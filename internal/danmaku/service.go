@@ -251,18 +251,23 @@ func (s *Service) matchAuto(ctx context.Context, pq ParsedQuery, req MatchReques
 			}()
 		}
 
+		batchMaxScore := 0
+		for _, bc := range batch {
+			if bc.Score > batchMaxScore {
+				batchMaxScore = bc.Score
+			}
+		}
 		var bestValid *fetchOutcome
 		var bestFallback *fetchOutcome
 		for i := 0; i < len(batch); i++ {
 			res := <-ch
 			r := res
 			if r.ok {
-				// Fast-First：首个高置信且条数 >= 80 的合法源直接胜出；否则等本批收集完挑条数最多者
-				if bestValid == nil || r.stats.Count > bestValid.stats.Count {
+				// Fast-First：仅当已拿到本批最高分梯队（>= batchMaxScore-5 且 >=110）且条数充足时才提前返回，防止低分快源抢跑高分正片源
+				if bestValid == nil || r.cand.Score > bestValid.cand.Score || (r.cand.Score == bestValid.cand.Score && r.stats.Count > bestValid.stats.Count) {
 					bestValid = &r
 				}
-				if bestValid.stats.Count >= 120 && bestValid.cand.Score >= 100 {
-					// 已经拿到高分充足真弹幕，立即返回，不让用户等慢源！
+				if bestValid.stats.Count >= 120 && bestValid.cand.Score >= 110 && bestValid.cand.Score >= batchMaxScore-5 {
 					return bestValid
 				}
 			} else if len(r.items) > 0 && r.reason == "no_comments" {

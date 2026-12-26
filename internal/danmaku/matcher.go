@@ -85,11 +85,11 @@ func ScoreCandidate(pq ParsedQuery, cand AnimeCandidate) (int, string) {
 				score -= 15
 			}
 		} else if pq.DurationSec >= 2000 {
-			// 真人剧常规片长（>=33 分钟，如《三体》45 分钟）：真人剧明显加分、动漫显著降权
+			// 真人剧常规片长（>=33 分钟，如《三体》45 分钟）：真人剧明显加分、动漫大幅降权（避免抢跑真人剧）
 			if candType == "tv" {
 				score += 28
 			} else if candType == "anime" {
-				score -= 35
+				score -= 55
 			}
 		} else {
 			if candType == "tv" {
