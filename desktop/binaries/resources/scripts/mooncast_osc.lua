@@ -9,6 +9,7 @@ local utils = require("mp.utils")
 local assdraw = require("mp.assdraw")
 
 local overlay = mp.create_osd_overlay("ass-events")
+local dm_overlay = mp.create_osd_overlay("ass-events")
 local IS_WIN = (package.config:sub(1, 1) == "\\")
 local UI_FONT = IS_WIN and "Microsoft YaHei UI" or "PingFang SC"
 local ui_scale = 1.0
@@ -51,8 +52,21 @@ local state = {
     cachedSubs = {},
     onlineSearchDone = false,
     onlineSearchError = "",
-    drawer = nil, -- nil | "episodes" | "qualities" | "audio" | "sub" | "speed"
+    drawer = nil, -- nil | "episodes" | "qualities" | "audio" | "sub" | "speed" | "danmaku"
     subTab = "tracks", -- "tracks" | "online" | "adjust"
+    dmTab = "style", -- "style" | "switch"
+    dmPrefs = { enabled = false, font_scale = 1.0, speed = 1.0, opacity = 0.8, area = 0.5 },
+    dmMeta = nil,
+    dmEmptyReason = "",
+    dmLoading = false,
+    dmCandidates = {},
+    dmSearchDone = false,
+    dmItems = {},
+    dmActive = {},
+    dmCursor = 1,
+    dmLastPos = -1,
+    dmFile = "",
+    dmTimer = nil,
     drawerScroll = 0,
     episodePage = 1,
     episodePageSize = 40,
@@ -259,6 +273,8 @@ local function toggle_drawer(name)
             end
         elseif name == "sub" and state.subTab == "online" and #state.onlineSubs == 0 then
             mp.commandv("script-message", "mc-action", "search_online_subs", "")
+        elseif name == "danmaku" and state.dmTab == "switch" and not state.dmSearchDone then
+            mp.commandv("script-message", "mc-action", "search_danmaku", "")
         end
     end
     render()
@@ -365,6 +381,459 @@ local function get_simple_drawer_items()
         end
     end
     return items
+end
+
+-- ============================================================
+-- Built-in GPU Danmaku Renderer via mp.create_osd_overlay("ass-events")
+-- Zero conflict with sid/secondary-sid, 100% 4K HDR/DV compatible.
+-- ============================================================
+local function dm_rgb_to_bgr_hex(rgb)
+    local n = tonumber(rgb) or 16777215
+    if n <= 0 or n > 16777215 then n = 16777215 end
+    local r = math.floor(n / 65536) % 256
+    local g = math.floor(n / 256) % 256
+    local b = n % 256
+    return string.format("%02X%02X%02X", b, g, r)
+end
+
+local function dm_estimate_width(text, font_px)
+    local w = 0
+    local i = 1
+    local len = #text
+    while i <= len do
+        local c = string.byte(text, i)
+        if c >= 0xE0 then
+            w = w + font_px * 1.02
+            i = i + 3
+        elseif c >= 0xC0 then
+            w = w + font_px * 0.72
+            i = i + 2
+        else
+            w = w + font_px * 0.56
+            i = i + 1
+        end
+    end
+    return w
+end
+
+local function dm_binary_search(items, target_sec)
+    local lo, hi = 1, #items + 1
+    while lo < hi do
+        local mid = math.floor((lo + hi) / 2)
+        if (items[mid][1] or 0) < target_sec then
+            lo = mid + 1
+        else
+            hi = mid
+        end
+    end
+    return lo
+end
+
+local function dm_clear_overlay()
+    state.dmActive = {}
+    state.dmLastPos = -1
+    dm_overlay.data = ""
+    dm_overlay:update()
+end
+
+local function dm_emit_prefs_change()
+    local raw = utils.format_json(state.dmPrefs)
+    if raw then
+        mp.commandv("script-message", "mc-action", "set_danmaku_prefs", raw)
+    end
+end
+
+local function render_danmaku()
+    if not state.dmPrefs.enabled or #state.dmItems == 0 then
+        if #state.dmActive > 0 or (dm_overlay.data and dm_overlay.data ~= "") then
+            dm_clear_overlay()
+        end
+        return
+    end
+    local osd_w, osd_h = mp.get_osd_size()
+    if not osd_w or osd_w < 40 or not osd_h or osd_h < 40 then return end
+
+    local pos = mp.get_property_number("time-pos", -1)
+    if not pos or pos < 0 then return end
+    local offset = (type(state.dmMeta) == "table" and tonumber(state.dmMeta.offset_sec)) or 0
+    local t = pos - offset
+    local paused = mp.get_property_bool("pause", false)
+
+    -- Seek > 2.5s or rewind > 0.3s -> clear active danmaku immediately
+    if state.dmLastPos < 0 or math.abs(t - state.dmLastPos) > 2.5 or t < state.dmLastPos - 0.3 then
+        state.dmActive = {}
+        state.dmCursor = dm_binary_search(state.dmItems, math.max(0, t - 0.1))
+    end
+    state.dmLastPos = t
+
+    local base_font = clamp(math.floor(osd_h * 0.040 + 0.5), 18, 44)
+    local font_px = math.max(14, math.floor(base_font * (state.dmPrefs.font_scale or 1.0) + 0.5))
+    local line_h = math.floor(font_px * 1.32 + 0.5)
+    local top_pad = math.max(10, math.floor(osd_h * 0.02))
+    local area_h = math.max(line_h, math.floor((osd_h - top_pad * 2) * (state.dmPrefs.area or 0.5)))
+    local lane_count = math.max(1, math.floor(area_h / line_h))
+    local h_gap = math.max(16, math.floor(font_px * 0.7))
+
+    if not paused then
+        local speed_mul = clamp(state.dmPrefs.speed or 1.0, 0.5, 2.0)
+        local play_rate = clamp(mp.get_property_number("speed", 1.0) or 1.0, 0.5, 2.5)
+        local scroll_dur = 8.4 / (speed_mul * play_rate)
+        local fixed_dur = 4.2 / play_rate
+
+        while state.dmCursor <= #state.dmItems do
+            local it = state.dmItems[state.dmCursor]
+            local it_t = tonumber(it[1]) or 0
+            if it_t > t then break end
+            state.dmCursor = state.dmCursor + 1
+
+            local txt = tostring(it[4] or "")
+            if (t - it_t) <= 1.8 and #state.dmActive < 56 and txt ~= "" then
+                local mode = (it[2] == 4 or it[2] == 5) and it[2] or 1
+                local tw = dm_estimate_width(txt, font_px)
+                local chosen = -1
+
+                if mode == 1 then
+                    local new_spd = (osd_w + tw) / scroll_dur
+                    for lane = 0, lane_count - 1 do
+                        local blocked = false
+                        for i = #state.dmActive, 1, -1 do
+                            local o = state.dmActive[i]
+                            if o.mode == 1 and o.lane == lane then
+                                local el = t - o.start_t
+                                local o_spd = (osd_w + o.w) / o.dur
+                                local o_right = osd_w - o_spd * el + o.w
+                                if o_right + h_gap > osd_w then
+                                    blocked = true
+                                elseif new_spd > o_spd then
+                                    local rem = math.max(0, o.dur - el)
+                                    if (osd_w - new_spd * rem) < h_gap then
+                                        blocked = true
+                                    end
+                                end
+                                break
+                            end
+                        end
+                        if not blocked then
+                            chosen = lane
+                            break
+                        end
+                    end
+                else
+                    for i = 0, lane_count - 1 do
+                        local tl = (mode == 4) and (lane_count - 1 - i) or i
+                        local occ = false
+                        for j = 1, #state.dmActive do
+                            local o = state.dmActive[j]
+                            if o.mode == mode and o.lane == tl and (t - o.start_t) < o.dur then
+                                occ = true
+                                break
+                            end
+                        end
+                        if not occ then
+                            chosen = tl
+                            break
+                        end
+                    end
+                end
+
+                if chosen >= 0 then
+                    table.insert(state.dmActive, {
+                        text = ass_escape(txt),
+                        mode = mode,
+                        bgr = dm_rgb_to_bgr_hex(it[3]),
+                        start_t = t,
+                        dur = (mode == 1) and scroll_dur or fixed_dur,
+                        w = tw,
+                        lane = chosen,
+                    })
+                end
+            end
+        end
+    end
+
+    local alpha_byte = clamp(math.floor((1.0 - clamp(state.dmPrefs.opacity or 0.8, 0.2, 1.0)) * 255 + 0.5), 0, 220)
+    local alpha_hex = string.format("%02X", alpha_byte)
+    local bord = math.max(1.5, font_px * 0.08)
+
+    local lines = {}
+    local next_active = {}
+    for i = 1, #state.dmActive do
+        local cm = state.dmActive[i]
+        local el = t - cm.start_t
+        if el >= 0 and el <= cm.dur then
+            local keep = true
+            local x = 0
+            if cm.mode == 1 then
+                local prog = el / cm.dur
+                x = osd_w - (osd_w + cm.w) * prog
+                if x + cm.w < -20 then keep = false end
+            else
+                x = math.max(8, (osd_w - cm.w) / 2)
+            end
+            if keep then
+                table.insert(next_active, cm)
+                local y = top_pad + cm.lane * line_h
+                if y + line_h <= top_pad + area_h + line_h * 0.35 then
+                    local align = (cm.mode == 1) and 7 or 8
+                    local draw_x = (cm.mode == 1) and math.floor(x) or math.floor(osd_w / 2)
+                    table.insert(lines, string.format(
+                        "{\\an%d\\pos(%d,%d)\\fn%s\\fs%d\\b1\\bord%.1f\\shad0\\1c&H%s&\\3c&H000000&\\1a&H%s&\\3a&H%s&}%s",
+                        align, draw_x, math.floor(y), UI_FONT, font_px, bord, cm.bgr, alpha_hex, alpha_hex, cm.text
+                    ))
+                end
+            end
+        end
+    end
+    state.dmActive = next_active
+
+    dm_overlay.res_x = osd_w
+    dm_overlay.res_y = osd_h
+    dm_overlay.data = table.concat(lines, "\n")
+    dm_overlay:update()
+end
+
+local function sync_danmaku_timer()
+    local should_run = (state.dmPrefs.enabled == true) and (#state.dmItems > 0)
+    if should_run then
+        if not state.dmTimer then
+            state.dmTimer = mp.add_periodic_timer(0.025, function()
+                local ok, err = pcall(render_danmaku)
+                if not ok then msg.error("danmaku render error: " .. tostring(err)) end
+            end)
+        else
+            state.dmTimer:resume()
+        end
+    else
+        if state.dmTimer then
+            state.dmTimer:stop()
+        end
+        dm_clear_overlay()
+    end
+end
+
+local function load_danmaku_file(path)
+    state.dmFile = path or ""
+    state.dmItems = {}
+    dm_clear_overlay()
+    if state.dmFile == "" then
+        sync_danmaku_timer()
+        return
+    end
+    local f = io.open(state.dmFile, "rb")
+    if not f then
+        sync_danmaku_timer()
+        return
+    end
+    local raw = f:read("*a")
+    f:close()
+    if raw and #raw > 2 then
+        local ok, parsed = pcall(utils.parse_json, raw)
+        if ok and type(parsed) == "table" then
+            state.dmItems = parsed
+        end
+    end
+    sync_danmaku_timer()
+end
+
+local function render_danmaku_popover(ass, dock_y, osd_w)
+    local pw = S(340)
+    local anchor = state.btnAnchors["dm_cfg"] or state.btnAnchors["danmaku"] or (osd_w - S(230))
+    local px = clamp(anchor - pw / 2, S(14), osd_w - pw - S(14))
+    local ph = (state.dmTab == "switch") and S(320) or S(312)
+    local py = math.max(S(52), dock_y - ph - S(10))
+    ph = math.min(ph, dock_y - py - S(8))
+
+    draw_card(ass, px, py, pw, ph, C.CARD_BG, "14", S(12), "D6")
+    add_hitbox("popover_bg", px, py, px + pw, py + ph, function() end)
+
+    draw_text(ass, px + S(14), py + S(18), 4, 14, C.WHITE, "内置弹幕", true)
+    local close_x1, close_y1, close_x2, close_y2 = px + pw - S(36), py + S(6), px + pw - S(8), py + S(30)
+    draw_text(ass, px + pw - S(22), py + S(18), 5, 14, is_hovered(close_x1, close_y1, close_x2, close_y2) and C.WHITE or C.MUTED, "×", true)
+    add_hitbox("dm_close", close_x1, close_y1, close_x2, close_y2, function()
+        state.drawer = nil
+        render()
+    end)
+
+    -- Tabs: 弹幕设置 | 换弹幕
+    local tab_y = py + S(34)
+    local tab_w = (pw - S(28)) / 2
+    draw_rect(ass, px + S(14), tab_y, pw - S(28), S(28), C.PILL_BG, "E6", S(8))
+    local tabs = {
+        { id = "style", label = "弹幕设置" },
+        { id = "switch", label = "换弹幕" },
+    }
+    for i, tb in ipairs(tabs) do
+        local tx = px + S(14) + (i - 1) * tab_w
+        local active = (state.dmTab == tb.id)
+        if active then
+            draw_rect(ass, tx + S(2), tab_y + S(2), tab_w - S(4), S(24), C.BLUE, "08", S(6))
+        end
+        draw_text(ass, tx + tab_w / 2, tab_y + S(14), 5, 12, active and C.WHITE or C.SILVER, tb.label, active)
+        add_hitbox("dm_tab_" .. tb.id, tx, tab_y, tx + tab_w, tab_y + S(28), function()
+            state.dmTab = tb.id
+            state.drawerScroll = 0
+            if tb.id == "switch" and not state.dmSearchDone then
+                mp.commandv("script-message", "mc-action", "search_danmaku", "")
+            end
+            render()
+        end)
+    end
+
+    -- Source summary banner
+    local sum_y = tab_y + S(34)
+    draw_rect(ass, px + S(14), sum_y, pw - S(28), S(26), C.PILL_BG, "E8", S(7))
+    local sum_txt = "弹幕已关闭"
+    if state.dmLoading then
+        sum_txt = "正在自动匹配弹幕…"
+    elseif type(state.dmMeta) == "table" and (tonumber(state.dmMeta.count) or 0) > 0 then
+        local pl = tostring(state.dmMeta.provider_label or state.dmMeta.provider or "")
+        local tt = tostring(state.dmMeta.title or "")
+        local epn = tonumber(state.dmMeta.episode_num) or 0
+        local ep_s = (epn > 0) and string.format(" 第%d集", epn) or ""
+        sum_txt = string.format("%s · %s%s (%d条)", pl, tt, ep_s, tonumber(state.dmMeta.count) or 0)
+    elseif state.dmPrefs.enabled then
+        sum_txt = (state.dmEmptyReason ~= "") and state.dmEmptyReason or "暂未匹配到弹幕，可点「换弹幕」"
+    end
+    draw_text(ass, px + S(22), sum_y + S(13), 4, 11, C.SOFT_WHITE, utf8_truncate(sum_txt, 26), false)
+    local ref_x1, ref_x2 = px + pw - S(58), px + pw - S(18)
+    draw_text(ass, (ref_x1 + ref_x2) / 2, sum_y + S(13), 5, 11, C.SKY, "刷新", false)
+    add_hitbox("dm_refresh", ref_x1, sum_y, ref_x2, sum_y + S(26), function()
+        mp.commandv("script-message", "mc-action", "refresh_danmaku", "")
+    end)
+
+    local cy = sum_y + S(34)
+    if state.dmTab == "style" then
+        local function draw_step_row(id, label, val_str, on_dec, on_inc)
+            draw_text(ass, px + S(16), cy + S(14), 4, 12, C.SILVER, label, false)
+            local bx1 = px + pw - S(140)
+            local bx2 = px + pw - S(42)
+            local bw = S(28)
+            local bh = S(24)
+            local h1 = is_hovered(bx1, cy + S(2), bx1 + bw, cy + S(2) + bh)
+            draw_rect(ass, bx1, cy + S(2), bw, bh, C.PILL_BG, h1 and "C0" or "E2", S(6))
+            draw_text(ass, bx1 + bw / 2, cy + S(14), 5, 13, C.WHITE, "−", true)
+            add_hitbox("dm_dec_" .. id, bx1, cy + S(2), bx1 + bw, cy + S(2) + bh, on_dec)
+
+            draw_text(ass, (bx1 + bw + bx2) / 2, cy + S(14), 5, 12, C.SKY, val_str, true)
+
+            local h2 = is_hovered(bx2, cy + S(2), bx2 + bw, cy + S(2) + bh)
+            draw_rect(ass, bx2, cy + S(2), bw, bh, C.PILL_BG, h2 and "C0" or "E2", S(6))
+            draw_text(ass, bx2 + bw / 2, cy + S(14), 5, 13, C.WHITE, "+", true)
+            add_hitbox("dm_inc_" .. id, bx2, cy + S(2), bx2 + bw, cy + S(2) + bh, on_inc)
+            cy = cy + S(34)
+        end
+
+        draw_step_row("font", "字体大小", string.format("%d%%", math.floor((state.dmPrefs.font_scale or 1.0) * 100 + 0.5)),
+            function()
+                state.dmPrefs.font_scale = clamp((state.dmPrefs.font_scale or 1.0) - 0.1, 0.7, 1.5)
+                dm_emit_prefs_change(); render()
+            end,
+            function()
+                state.dmPrefs.font_scale = clamp((state.dmPrefs.font_scale or 1.0) + 0.1, 0.7, 1.5)
+                dm_emit_prefs_change(); render()
+            end
+        )
+
+        draw_step_row("speed", "弹幕速度", string.format("%.1fx", state.dmPrefs.speed or 1.0),
+            function()
+                state.dmPrefs.speed = clamp((state.dmPrefs.speed or 1.0) - 0.2, 0.5, 2.0)
+                dm_emit_prefs_change(); render()
+            end,
+            function()
+                state.dmPrefs.speed = clamp((state.dmPrefs.speed or 1.0) + 0.2, 0.5, 2.0)
+                dm_emit_prefs_change(); render()
+            end
+        )
+
+        draw_step_row("opacity", "不透明度", string.format("%d%%", math.floor((state.dmPrefs.opacity or 0.8) * 100 + 0.5)),
+            function()
+                state.dmPrefs.opacity = clamp((state.dmPrefs.opacity or 0.8) - 0.1, 0.2, 1.0)
+                dm_emit_prefs_change(); render()
+            end,
+            function()
+                state.dmPrefs.opacity = clamp((state.dmPrefs.opacity or 0.8) + 0.1, 0.2, 1.0)
+                dm_emit_prefs_change(); render()
+            end
+        )
+
+        -- 4-step Display Area pills
+        draw_text(ass, px + S(16), cy + S(10), 4, 12, C.SILVER, "显示区域", false)
+        cy = cy + S(24)
+        local areas = {
+            { v = 0.25, label = "1/4屏" },
+            { v = 0.50, label = "半屏" },
+            { v = 0.75, label = "3/4屏" },
+            { v = 1.00, label = "全屏" },
+        }
+        local aw = (pw - S(28) - S(18)) / 4
+        for i, a in ipairs(areas) do
+            local ax = px + S(14) + (i - 1) * (aw + S(6))
+            local active = math.abs((state.dmPrefs.area or 0.5) - a.v) < 0.05
+            draw_rect(ass, ax, cy, aw, S(26), active and C.BLUE or C.PILL_BG, active and "08" or "E4", S(6))
+            draw_text(ass, ax + aw / 2, cy + S(13), 5, 11, C.WHITE, a.label, active)
+            add_hitbox("dm_area_" .. i, ax, cy, ax + aw, cy + S(26), function()
+                state.dmPrefs.area = a.v
+                dm_emit_prefs_change()
+                render()
+            end)
+        end
+        cy = cy + S(36)
+
+        -- Reset default button
+        local rx1, rx2 = px + S(14), px + pw - S(14)
+        local hov_rst = is_hovered(rx1, cy, rx2, cy + S(26))
+        draw_rect(ass, rx1, cy, rx2 - rx1, S(26), C.PILL_BG, hov_rst and "C4" or "E6", S(7))
+        draw_text(ass, (rx1 + rx2) / 2, cy + S(13), 5, 11, C.SOFT_WHITE, "恢复默认样式", false)
+        add_hitbox("dm_reset_style", rx1, cy, rx2, cy + S(26), function()
+            state.dmPrefs.font_scale = 1.0
+            state.dmPrefs.speed = 1.0
+            state.dmPrefs.opacity = 0.8
+            state.dmPrefs.area = 0.5
+            dm_emit_prefs_change()
+            render()
+        end)
+    else
+        -- Switch Danmaku source list
+        local has_bound = (type(state.dmMeta) == "table" and state.dmMeta.bound == true)
+        if has_bound then
+            local bx1, bx2 = px + S(14), px + pw - S(14)
+            draw_rect(ass, bx1, cy, bx2 - bx1, S(26), C.PILL_BG, "E2", S(7))
+            draw_text(ass, (bx1 + bx2) / 2, cy + S(13), 5, 11, C.SKY, "解除手动绑定，恢复全自动匹配", false)
+            add_hitbox("dm_unbind", bx1, cy, bx2, cy + S(26), function()
+                mp.commandv("script-message", "mc-action", "unbind_danmaku", "")
+                state.dmTab = "style"
+                render()
+            end)
+            cy = cy + S(32)
+        end
+
+        if not state.dmSearchDone then
+            draw_text(ass, px + pw / 2, cy + S(44), 5, 12, C.MUTED, "正在跨平台检索候选弹幕源…", false)
+        elseif #state.dmCandidates == 0 then
+            draw_text(ass, px + pw / 2, cy + S(44), 5, 12, C.MUTED, "未搜到备选弹幕源", false)
+        else
+            local max_rows = math.max(3, math.floor((py + ph - cy - S(10)) / S(30)))
+            local start_i = clamp(state.drawerScroll + 1, 1, math.max(1, #state.dmCandidates - max_rows + 1))
+            local end_i = math.min(#state.dmCandidates, start_i + max_rows - 1)
+            for i = start_i, end_i do
+                local c = state.dmCandidates[i]
+                local hov = is_hovered(px + S(14), cy, px + pw - S(14), cy + S(26))
+                draw_rect(ass, px + S(14), cy, pw - S(28), S(26), C.PILL_BG, hov and "C4" or "E8", S(7))
+                local yr = (tonumber(c.year) or 0) > 0 and string.format(" (%d)", tonumber(c.year)) or ""
+                local lbl = string.format("[%s] %s%s", tostring(c.provider_name or c.provider or ""), tostring(c.title or ""), yr)
+                draw_text(ass, px + S(22), cy + S(13), 4, 11, C.WHITE, utf8_truncate(lbl, 28), false)
+                add_hitbox("dm_cand_" .. i, px + S(14), cy, px + pw - S(14), cy + S(26), function()
+                    local raw = utils.format_json(c)
+                    if raw then
+                        mp.commandv("script-message", "mc-action", "bind_danmaku", raw)
+                    end
+                    state.dmTab = "style"
+                    render()
+                end)
+                cy = cy + S(30)
+            end
+        end
+    end
 end
 
 local function render_sub_popover(ass, dock_y, osd_w)
@@ -1130,6 +1599,10 @@ local function render_inner()
             table.insert(right_btns, { id = "episodes", w = 68, label = string.format("选集(%d)", #state.episodes), active = (state.drawer == "episodes"), fn = function() toggle_drawer("episodes") end })
         end
         table.insert(right_btns, { id = "sub", w = 48, label = "字幕", active = sub_active, fn = function() toggle_drawer("sub") end })
+        table.insert(right_btns, { id = "dm_cfg", w = 36, label = "弹设", active = (state.drawer == "danmaku"), fn = function() toggle_drawer("danmaku") end })
+        table.insert(right_btns, { id = "danmaku", w = 48, label = "弹幕", active = (state.dmPrefs.enabled == true), fn = function()
+            mp.commandv("script-message", "mc-action", "toggle_danmaku", "")
+        end })
         table.insert(right_btns, { id = "audio", w = 48, label = "音轨", active = (state.drawer == "audio"), fn = function() toggle_drawer("audio") end })
         table.insert(right_btns, { id = "qualities", w = 62, label = q_label, active = (state.drawer == "qualities"), fn = function() toggle_drawer("qualities") end })
         table.insert(right_btns, { id = "speed", w = 48, label = string.format("%.2gx", sp), active = (state.drawer == "speed"), fn = function() toggle_drawer("speed") end })
@@ -1185,6 +1658,8 @@ local function render_inner()
         -- 3. Anchored Popover above clicked button
         if state.drawer == "sub" then
             render_sub_popover(ass, dock_y, osd_w)
+        elseif state.drawer == "danmaku" then
+            render_danmaku_popover(ass, dock_y, osd_w)
         elseif state.drawer then
             render_simple_popover(ass, dock_y, osd_w)
         end
@@ -1240,6 +1715,25 @@ mp.register_script_message("mc-sync", function(payload)
         end
     end
     if data.resetPosPending ~= nil then state.resetPosPending = data.resetPosPending and true or false end
+    if type(data.danmakuPrefs) == "table" then
+        local dp = data.danmakuPrefs
+        state.dmPrefs.enabled = dp.enabled and true or false
+        if type(dp.font_scale) == "number" then state.dmPrefs.font_scale = clamp(dp.font_scale, 0.7, 1.5) end
+        if type(dp.speed) == "number" then state.dmPrefs.speed = clamp(dp.speed, 0.5, 2.0) end
+        if type(dp.opacity) == "number" then state.dmPrefs.opacity = clamp(dp.opacity, 0.2, 1.0) end
+        if type(dp.area) == "number" then state.dmPrefs.area = clamp(dp.area, 0.25, 1.0) end
+        sync_danmaku_timer()
+    end
+    if data.danmakuMeta ~= nil then
+        state.dmMeta = (type(data.danmakuMeta) == "table") and data.danmakuMeta or nil
+    end
+    if data.danmakuEmptyReason ~= nil then state.dmEmptyReason = tostring(data.danmakuEmptyReason or "") end
+    if data.danmakuLoading ~= nil then state.dmLoading = data.danmakuLoading and true or false end
+    if type(data.danmakuCandidates) == "table" then state.dmCandidates = data.danmakuCandidates end
+    if data.danmakuSearchDone ~= nil then state.dmSearchDone = data.danmakuSearchDone and true or false end
+    if data.danmakuFile ~= nil then
+        load_danmaku_file(tostring(data.danmakuFile or ""))
+    end
     if data.toast and data.toast ~= "" then show_toast(data.toast) end
     render()
 end)

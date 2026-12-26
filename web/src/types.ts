@@ -653,3 +653,63 @@ export interface RoomWSMessage {
   code?: string;
   message?: string;
 }
+
+export interface DanmakuPrefs {
+  enabled: boolean;
+  font_scale: number; // 0.7 ~ 1.5
+  speed: number;      // 0.5 ~ 2.0
+  opacity: number;    // 0.2 ~ 1.0
+  area: number;       // 0.25 | 0.5 | 0.75 | 1.0
+  updated_at?: number;
+}
+
+/** 紧凑弹幕数组：[time_sec, mode(1滚动/4底部/5顶部), rgb_int, text] */
+export type CompactDanmakuItem = [number, number, number, string];
+
+export interface DanmakuMatchMeta {
+  provider: string;
+  provider_label: string;
+  external_id: string;
+  title: string;
+  year: number;
+  episode_num: number;
+  episode_title: string;
+  count: number;
+  max_time_sec: number;
+  cover?: number;
+  peak_share?: number;
+  confidence?: number;
+  cached?: boolean;
+  bound?: boolean;
+  offset_sec?: number;
+  elapsed_ms?: number;
+}
+
+export interface DanmakuMatchResponse {
+  matched: boolean;
+  empty_kind?: string;
+  empty_reason?: string;
+  meta: DanmakuMatchMeta;
+  items: CompactDanmakuItem[];
+}
+
+export interface DanmakuSearchCandidate {
+  provider: string;
+  provider_name: string;
+  external_id: string;
+  play_url?: string;
+  title: string;
+  media_type: string;
+  year: number;
+  season?: number;
+  episode_count?: number;
+  channel?: string;
+}
+
+export interface DanmakuEpisodeCandidate {
+  episode_num: number;
+  title: string;
+  episode_id: string;
+  play_url?: string;
+  duration_sec?: number;
+}

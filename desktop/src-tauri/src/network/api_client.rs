@@ -109,6 +109,71 @@ pub struct AdoptedSubtitle {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DanmakuPrefs {
+    pub enabled: bool,
+    pub font_scale: f64,
+    pub speed: f64,
+    pub opacity: f64,
+    pub area: f64,
+}
+
+impl Default for DanmakuPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            font_scale: 1.0,
+            speed: 1.0,
+            opacity: 0.8,
+            area: 0.5,
+        }
+    }
+}
+
+impl DanmakuPrefs {
+    pub fn normalized(self) -> Self {
+        let area = if self.area <= 0.375 {
+            0.25
+        } else if self.area <= 0.625 {
+            0.5
+        } else if self.area <= 0.875 {
+            0.75
+        } else {
+            1.0
+        };
+        Self {
+            enabled: self.enabled,
+            font_scale: self.font_scale.clamp(0.7, 1.5),
+            speed: self.speed.clamp(0.5, 2.0),
+            opacity: self.opacity.clamp(0.2, 1.0),
+            area,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DanmakuCandidate {
+    pub provider: String,
+    pub provider_name: String,
+    pub external_id: String,
+    pub title: String,
+    pub media_type: String,
+    pub year: i32,
+    pub channel: String,
+}
+
+pub fn save_danmaku_json_to_temp(items_json: &str) -> Result<std::path::PathBuf, String> {
+    let dir = std::env::temp_dir().join("mooncast-danmaku");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建弹幕缓存目录失败: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("dm_{ts}.json"));
+    std::fs::write(&path, items_json.as_bytes()).map_err(|e| format!("写入弹幕临时文件失败: {e}"))?;
+    Ok(path)
+}
+
 pub fn save_subtitle_to_temp(name: &str, ext: &str, content: &str) -> Result<std::path::PathBuf, String> {
     let dir = std::env::temp_dir().join("mooncast-subs");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建字幕缓存目录失败: {e}"))?;
@@ -556,6 +621,187 @@ impl MoonCastApiClient {
             offset_sec: o.get("offset_sec").and_then(|v| v.as_f64()).unwrap_or(0.0),
             content: json_str(&o, "content"),
         })
+    }
+
+    // ---- 内置零配置弹幕引擎 API ----
+
+    pub async fn get_danmaku_prefs(
+        &self,
+        override_origin: Option<&str>,
+        override_token: Option<&str>,
+    ) -> Result<DanmakuPrefs, String> {
+        let base = self.effective_base_url(override_origin);
+        if base.is_empty() {
+            return Ok(DanmakuPrefs::default());
+        }
+        let v = self
+            .request_json("GET", &base, "/api/v1/danmaku/prefs", None, override_token)
+            .await?;
+        let prefs: DanmakuPrefs = serde_json::from_value(v).unwrap_or_default();
+        Ok(prefs.normalized())
+    }
+
+    pub async fn save_danmaku_prefs(
+        &self,
+        prefs: &DanmakuPrefs,
+        override_origin: Option<&str>,
+        override_token: Option<&str>,
+    ) -> Result<DanmakuPrefs, String> {
+        let base = self.effective_base_url(override_origin);
+        if base.is_empty() {
+            return Ok(prefs.clone().normalized());
+        }
+        let norm = prefs.clone().normalized();
+        let body = json!({
+            "enabled": norm.enabled,
+            "font_scale": norm.font_scale,
+            "speed": norm.speed,
+            "opacity": norm.opacity,
+            "area": norm.area,
+        });
+        let v = self
+            .request_json("PUT", &base, "/api/v1/danmaku/prefs", Some(body), override_token)
+            .await?;
+        Ok(serde_json::from_value::<DanmakuPrefs>(v)
+            .unwrap_or(norm)
+            .normalized())
+    }
+
+    pub async fn match_danmaku_raw(
+        &self,
+        title: &str,
+        file_name: &str,
+        media_type: &str,
+        episode: usize,
+        duration_sec: i64,
+        media_key: &str,
+        force: bool,
+        override_origin: Option<&str>,
+        override_token: Option<&str>,
+    ) -> Result<Value, String> {
+        let base = self.effective_base_url(override_origin);
+        if base.is_empty() {
+            return Err("未配置月映服务器地址".to_string());
+        }
+        let mut qs = Vec::new();
+        if !title.trim().is_empty() {
+            qs.push(format!("title={}", encode_uri_component(title.trim())));
+        }
+        if !file_name.trim().is_empty() {
+            qs.push(format!("file_name={}", encode_uri_component(file_name.trim())));
+        }
+        if !media_type.trim().is_empty() {
+            qs.push(format!("media_type={}", encode_uri_component(media_type.trim())));
+        }
+        if episode > 0 {
+            qs.push(format!("episode={episode}"));
+        }
+        if duration_sec > 0 {
+            qs.push(format!("duration_sec={duration_sec}"));
+        }
+        if !media_key.trim().is_empty() {
+            qs.push(format!("media_key={}", encode_uri_component(media_key.trim())));
+        }
+        if force {
+            qs.push("force=1".to_string());
+        }
+        let path = format!("/api/v1/danmaku/match?{}", qs.join("&"));
+        self.request_json("GET", &base, &path, None, override_token)
+            .await
+    }
+
+    pub async fn search_danmaku(
+        &self,
+        kw: &str,
+        media_type: &str,
+        override_origin: Option<&str>,
+        override_token: Option<&str>,
+    ) -> Result<Vec<DanmakuCandidate>, String> {
+        let base = self.effective_base_url(override_origin);
+        if base.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut path = format!("/api/v1/danmaku/search?kw={}", encode_uri_component(kw.trim()));
+        if !media_type.trim().is_empty() {
+            path.push_str(&format!("&media_type={}", encode_uri_component(media_type.trim())));
+        }
+        let v = self
+            .request_json("GET", &base, &path, None, override_token)
+            .await?;
+        let arr = v
+            .get("items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for item in arr {
+            let prov = json_str(&item, "provider");
+            let ext_id = json_str(&item, "external_id");
+            let title = json_str(&item, "title");
+            if prov.is_empty() || ext_id.is_empty() || title.is_empty() {
+                continue;
+            }
+            out.push(DanmakuCandidate {
+                provider: prov.clone(),
+                provider_name: {
+                    let pn = json_str(&item, "provider_name");
+                    if pn.is_empty() { prov } else { pn }
+                },
+                external_id: ext_id,
+                title,
+                media_type: json_str(&item, "media_type"),
+                year: item.get("year").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+                channel: json_str(&item, "channel"),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn bind_danmaku_raw(
+        &self,
+        media_key: &str,
+        cand: &DanmakuCandidate,
+        episode: usize,
+        duration_sec: i64,
+        override_origin: Option<&str>,
+        override_token: Option<&str>,
+    ) -> Result<Value, String> {
+        let base = self.effective_base_url(override_origin);
+        if base.is_empty() {
+            return Err("未配置月映服务器地址".to_string());
+        }
+        let body = json!({
+            "media_key": media_key,
+            "provider": cand.provider,
+            "external_id": cand.external_id,
+            "title": cand.title,
+            "media_type": cand.media_type,
+            "year": cand.year,
+            "episode": episode,
+            "duration_sec": duration_sec,
+        });
+        self.request_json("POST", &base, "/api/v1/danmaku/bind", Some(body), override_token)
+            .await
+    }
+
+    pub async fn unbind_danmaku(
+        &self,
+        media_key: &str,
+        override_origin: Option<&str>,
+        override_token: Option<&str>,
+    ) -> Result<(), String> {
+        let base = self.effective_base_url(override_origin);
+        if base.is_empty() || media_key.trim().is_empty() {
+            return Ok(());
+        }
+        let path = format!(
+            "/api/v1/danmaku/bind?media_key={}",
+            encode_uri_component(media_key.trim())
+        );
+        let _ = self
+            .request_json("DELETE", &base, &path, None, override_token)
+            .await?;
+        Ok(())
     }
 
     fn is_transient_transport_error(err: &reqwest::Error) -> bool {

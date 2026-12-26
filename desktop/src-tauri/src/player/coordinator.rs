@@ -11,8 +11,8 @@ use tokio::task::JoinHandle;
 use crate::config::{ColorToneMode, DecoderMode, DolbyVisionPolicy, PrefsStore};
 use crate::debug::DiagnosticLog;
 use crate::network::{
-    save_subtitle_to_temp, CachedSubtitleRec, HistoryReportRequest, MoonCastApiClient,
-    OnlineSubtitleItem, PlayInfoResponse,
+    save_danmaku_json_to_temp, save_subtitle_to_temp, CachedSubtitleRec, DanmakuCandidate,
+    DanmakuPrefs, HistoryReportRequest, MoonCastApiClient, OnlineSubtitleItem, PlayInfoResponse,
 };
 use crate::player::local_proxy::{LocalMultiThreadProxy, ProxyTarget, RefreshTargetFn};
 use crate::player::models::{
@@ -69,6 +69,7 @@ struct EpisodeSwitchCtx {
     settled_episode: Arc<Mutex<SettledEpisode>>,
     room_sync: Arc<RwLock<Option<Arc<RoomSyncManager>>>>,
     remote_switching: Arc<AtomicBool>,
+    danmaku_prefs: Arc<RwLock<DanmakuPrefs>>,
 }
 
 struct ActiveSession {
@@ -311,6 +312,7 @@ impl PlaybackSessionCoordinator {
         let room_sync_holder: Arc<RwLock<Option<Arc<RoomSyncManager>>>> =
             Arc::new(RwLock::new(None));
         let remote_switching = Arc::new(AtomicBool::new(false));
+        let danmaku_prefs_arc = Arc::new(RwLock::new(DanmakuPrefs::default()));
         let switch_ctx = EpisodeSwitchCtx {
             api: self.api.clone(),
             redirect_resolver: self.redirect_resolver.clone(),
@@ -331,6 +333,7 @@ impl PlaybackSessionCoordinator {
             settled_episode,
             room_sync: room_sync_holder.clone(),
             remote_switching: remote_switching.clone(),
+            danmaku_prefs: danmaku_prefs_arc.clone(),
         };
 
         let closed_by_us = Arc::new(AtomicBool::new(false));
@@ -364,6 +367,29 @@ impl PlaybackSessionCoordinator {
                     let payload = serde_json::json!({ "cachedSubs": recs }).to_string();
                     let _ = ipc_ev.send_script_message("mc-sync", &payload).await;
                 }
+            }
+            // Prefetch user Danmaku prefs and auto-load comments if user has Danmaku enabled
+            {
+                let api_dm = api_ev.clone();
+                let ipc_dm = ipc_ev.clone();
+                let state_dm = state_ev.clone();
+                let ctx_dm = switch_ctx_ev.clone();
+                tokio::spawn(async move {
+                    let prefs = api_dm
+                        .get_danmaku_prefs(
+                            Some(&ctx_dm.args.server_origin),
+                            ctx_dm.args.auth_token.as_deref(),
+                        )
+                        .await
+                        .unwrap_or_default()
+                        .normalized();
+                    *ctx_dm.danmaku_prefs.write().await = prefs.clone();
+                    let p_msg = serde_json::json!({ "danmakuPrefs": prefs }).to_string();
+                    let _ = ipc_dm.send_script_message("mc-sync", &p_msg).await;
+                    if prefs.enabled {
+                        fetch_and_push_danmaku(&api_dm, &ipc_dm, &state_dm, &ctx_dm.args, false).await;
+                    }
+                });
             }
             while let Ok(ev) = ev_rx.recv().await {
                 match ev {
@@ -541,6 +567,183 @@ impl PlaybackSessionCoordinator {
                                             p.subtitle_scale = clamped;
                                         });
                                     }
+                                }
+                                "toggle_danmaku" => {
+                                    let next = {
+                                        let mut dp = switch_ctx_ev.danmaku_prefs.write().await;
+                                        dp.enabled = !dp.enabled;
+                                        dp.clone().normalized()
+                                    };
+                                    let p_msg = serde_json::json!({
+                                        "danmakuPrefs": next,
+                                        "toast": if next.enabled { "弹幕已开启" } else { "弹幕已关闭" }
+                                    })
+                                    .to_string();
+                                    let _ = ipc_ev.send_script_message("mc-sync", &p_msg).await;
+                                    let api_dm = api_ev.clone();
+                                    let ipc_dm = ipc_ev.clone();
+                                    let state_dm = state_ev.clone();
+                                    let args_dm = switch_ctx_ev.args.clone();
+                                    let next_save = next.clone();
+                                    tokio::spawn(async move {
+                                        let _ = api_dm
+                                            .save_danmaku_prefs(
+                                                &next_save,
+                                                Some(&args_dm.server_origin),
+                                                args_dm.auth_token.as_deref(),
+                                            )
+                                            .await;
+                                        if next_save.enabled {
+                                            fetch_and_push_danmaku(&api_dm, &ipc_dm, &state_dm, &args_dm, false).await;
+                                        }
+                                    });
+                                }
+                                "set_danmaku_prefs" => {
+                                    if let Ok(parsed) = serde_json::from_str::<DanmakuPrefs>(&a1) {
+                                        let norm = parsed.normalized();
+                                        let prev_enabled = switch_ctx_ev.danmaku_prefs.read().await.enabled;
+                                        *switch_ctx_ev.danmaku_prefs.write().await = norm.clone();
+                                        let p_msg = serde_json::json!({ "danmakuPrefs": norm }).to_string();
+                                        let _ = ipc_ev.send_script_message("mc-sync", &p_msg).await;
+                                        let api_dm = api_ev.clone();
+                                        let ipc_dm = ipc_ev.clone();
+                                        let state_dm = state_ev.clone();
+                                        let args_dm = switch_ctx_ev.args.clone();
+                                        tokio::spawn(async move {
+                                            let _ = api_dm
+                                                .save_danmaku_prefs(
+                                                    &norm,
+                                                    Some(&args_dm.server_origin),
+                                                    args_dm.auth_token.as_deref(),
+                                                )
+                                                .await;
+                                            if norm.enabled && !prev_enabled {
+                                                fetch_and_push_danmaku(&api_dm, &ipc_dm, &state_dm, &args_dm, false).await;
+                                            }
+                                        });
+                                    }
+                                }
+                                "refresh_danmaku" => {
+                                    let api_dm = api_ev.clone();
+                                    let ipc_dm = ipc_ev.clone();
+                                    let state_dm = state_ev.clone();
+                                    let args_dm = switch_ctx_ev.args.clone();
+                                    tokio::spawn(async move {
+                                        fetch_and_push_danmaku(&api_dm, &ipc_dm, &state_dm, &args_dm, true).await;
+                                    });
+                                }
+                                "search_danmaku" => {
+                                    let api_dm = api_ev.clone();
+                                    let ipc_dm = ipc_ev.clone();
+                                    let state_dm = state_ev.clone();
+                                    let args_dm = switch_ctx_ev.args.clone();
+                                    let kw_arg = a1.trim().to_string();
+                                    tokio::spawn(async move {
+                                        let (title_q, ep_count) = {
+                                            let st = state_dm.read().await;
+                                            (st.title.clone(), st.episodes.len())
+                                        };
+                                        let kw = if kw_arg.is_empty() { title_q } else { kw_arg };
+                                        let mtype = if ep_count > 1 { "tv" } else { "" };
+                                        match api_dm
+                                            .search_danmaku(
+                                                &kw,
+                                                mtype,
+                                                Some(&args_dm.server_origin),
+                                                args_dm.auth_token.as_deref(),
+                                            )
+                                            .await
+                                        {
+                                            Ok(items) => {
+                                                let msg = serde_json::json!({
+                                                    "danmakuCandidates": items,
+                                                    "danmakuSearchDone": true
+                                                })
+                                                .to_string();
+                                                let _ = ipc_dm.send_script_message("mc-sync", &msg).await;
+                                            }
+                                            Err(err) => {
+                                                let msg = serde_json::json!({
+                                                    "danmakuCandidates": [],
+                                                    "danmakuSearchDone": true,
+                                                    "toast": format!("搜索弹幕失败: {err}")
+                                                })
+                                                .to_string();
+                                                let _ = ipc_dm.send_script_message("mc-sync", &msg).await;
+                                            }
+                                        }
+                                    });
+                                }
+                                "bind_danmaku" => {
+                                    if let Ok(cand) = serde_json::from_str::<DanmakuCandidate>(&a1) {
+                                        let api_dm = api_ev.clone();
+                                        let ipc_dm = ipc_ev.clone();
+                                        let state_dm = state_ev.clone();
+                                        let ctx_dm = switch_ctx_ev.clone();
+                                        tokio::spawn(async move {
+                                            let (ep_num, dur_sec) = {
+                                                let st = state_dm.read().await;
+                                                let ep = if st.episodes.len() > 1 { st.current_index + 1 } else { 0 };
+                                                (ep, st.duration_sec.max(0.0) as i64)
+                                            };
+                                            match api_dm
+                                                .bind_danmaku_raw(
+                                                    &ctx_dm.args.media_key,
+                                                    &cand,
+                                                    ep_num,
+                                                    dur_sec,
+                                                    Some(&ctx_dm.args.server_origin),
+                                                    ctx_dm.args.auth_token.as_deref(),
+                                                )
+                                                .await
+                                            {
+                                                Ok(resp) => {
+                                                    push_danmaku_value_to_osc(&ipc_dm, &resp).await;
+                                                    let next_prefs = {
+                                                        let mut dp = ctx_dm.danmaku_prefs.write().await;
+                                                        dp.enabled = true;
+                                                        dp.clone().normalized()
+                                                    };
+                                                    let _ = api_dm
+                                                        .save_danmaku_prefs(
+                                                            &next_prefs,
+                                                            Some(&ctx_dm.args.server_origin),
+                                                            ctx_dm.args.auth_token.as_deref(),
+                                                        )
+                                                        .await;
+                                                    let p_msg = serde_json::json!({
+                                                        "danmakuPrefs": next_prefs,
+                                                        "toast": format!("已切换弹幕: {} · {}", cand.provider_name, cand.title)
+                                                    })
+                                                    .to_string();
+                                                    let _ = ipc_dm.send_script_message("mc-sync", &p_msg).await;
+                                                }
+                                                Err(err) => {
+                                                    let msg = serde_json::json!({
+                                                        "toast": format!("切换弹幕源失败: {err}")
+                                                    })
+                                                    .to_string();
+                                                    let _ = ipc_dm.send_script_message("mc-sync", &msg).await;
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                "unbind_danmaku" => {
+                                    let api_dm = api_ev.clone();
+                                    let ipc_dm = ipc_ev.clone();
+                                    let state_dm = state_ev.clone();
+                                    let args_dm = switch_ctx_ev.args.clone();
+                                    tokio::spawn(async move {
+                                        let _ = api_dm
+                                            .unbind_danmaku(
+                                                &args_dm.media_key,
+                                                Some(&args_dm.server_origin),
+                                                args_dm.auth_token.as_deref(),
+                                            )
+                                            .await;
+                                        fetch_and_push_danmaku(&api_dm, &ipc_dm, &state_dm, &args_dm, true).await;
+                                    });
                                 }
                                 _ => {}
                             }
@@ -1842,10 +2045,27 @@ async fn perform_episode_switch(
         "cachedSubs": [],
         "onlineSearchDone": false,
         "onlineSearchError": "",
+        "danmakuFile": "",
+        "danmakuMeta": serde_json::Value::Null,
+        "danmakuEmptyReason": "",
         "toast": format!("已切换: {}", ep.name),
     })
     .to_string();
     let _ = ctx.ipc.send_script_message("mc-sync", &sync_payload).await;
+
+    // Async refresh Danmaku for the newly switched episode if enabled
+    if ctx.danmaku_prefs.read().await.enabled {
+        let api_dm = ctx.api.clone();
+        let ipc_dm = ctx.ipc.clone();
+        let state_dm = ctx.state.clone();
+        let args_dm = ctx.args.clone();
+        let gen_dm = ctx.switch_gen.clone();
+        tokio::spawn(async move {
+            if gen_dm.load(Ordering::Acquire) == gen {
+                fetch_and_push_danmaku(&api_dm, &ipc_dm, &state_dm, &args_dm, false).await;
+            }
+        });
+    }
 
     // Async refresh cached subtitle recommendations for the newly switched episode
     let api_sub = ctx.api.clone();
@@ -2191,6 +2411,97 @@ async fn select_preferred_stream_target(
     )
 }
 
+async fn push_danmaku_value_to_osc(ipc: &MpvIpcClient, resp: &Value) {
+    let matched = resp.get("matched").and_then(|v| v.as_bool()).unwrap_or(false);
+    let empty_reason = resp
+        .get("empty_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let meta = resp.get("meta").cloned().unwrap_or(Value::Null);
+    let file_path = if matched {
+        if let Some(items) = resp.get("items").and_then(|v| v.as_array()) {
+            if !items.is_empty() {
+                if let Ok(raw_items) = serde_json::to_string(items) {
+                    save_danmaku_json_to_temp(&raw_items)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let payload = serde_json::json!({
+        "danmakuFile": file_path,
+        "danmakuMeta": meta,
+        "danmakuEmptyReason": empty_reason,
+        "danmakuLoading": false,
+    })
+    .to_string();
+    let _ = ipc.send_script_message("mc-sync", &payload).await;
+}
+
+async fn fetch_and_push_danmaku(
+    api: &MoonCastApiClient,
+    ipc: &MpvIpcClient,
+    state: &Arc<RwLock<PlaybackState>>,
+    args: &PlayerLaunchArgs,
+    force: bool,
+) {
+    let loading_msg = serde_json::json!({ "danmakuLoading": true }).to_string();
+    let _ = ipc.send_script_message("mc-sync", &loading_msg).await;
+
+    let (title, file_name, media_type, episode, duration_sec) = {
+        let st = state.read().await;
+        let is_tv = st.episodes.len() > 1;
+        let ep = if is_tv { st.current_index + 1 } else { 0 };
+        (
+            if st.title.trim().is_empty() {
+                args.title.clone()
+            } else {
+                st.title.clone()
+            },
+            st.file_name.clone(),
+            if is_tv { "tv".to_string() } else { String::new() },
+            ep,
+            st.duration_sec.max(0.0) as i64,
+        )
+    };
+
+    match api
+        .match_danmaku_raw(
+            &title,
+            &file_name,
+            &media_type,
+            episode,
+            duration_sec,
+            &args.media_key,
+            force,
+            Some(&args.server_origin),
+            args.auth_token.as_deref(),
+        )
+        .await
+    {
+        Ok(resp) => push_danmaku_value_to_osc(ipc, &resp).await,
+        Err(err) => {
+            let msg = serde_json::json!({
+                "danmakuFile": "",
+                "danmakuLoading": false,
+                "danmakuEmptyReason": err,
+            })
+            .to_string();
+            let _ = ipc.send_script_message("mc-sync", &msg).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2255,5 +2566,22 @@ mod tests {
         assert!(!is_hls_content_type("video/mp4"));
         assert!(!is_hls_content_type("application/octet-stream"));
         assert!(!is_hls_content_type(""));
+    }
+
+    #[test]
+    fn danmaku_prefs_clamps_bounds_and_snaps_area() {
+        let p = DanmakuPrefs {
+            enabled: true,
+            font_scale: 3.0,
+            speed: 0.1,
+            opacity: 0.05,
+            area: 0.72,
+        }
+        .normalized();
+        assert!(p.enabled);
+        assert!((p.font_scale - 1.5).abs() < 1e-6);
+        assert!((p.speed - 0.5).abs() < 1e-6);
+        assert!((p.opacity - 0.2).abs() < 1e-6);
+        assert!((p.area - 0.75).abs() < 1e-6);
     }
 }

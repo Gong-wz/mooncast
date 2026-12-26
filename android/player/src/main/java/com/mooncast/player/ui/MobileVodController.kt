@@ -43,6 +43,7 @@ class MobileVodController(
     private val btnUnlock: ImageView = root.findViewById(R.id.btn_unlock)
     private val btnRefresh: TextView = root.findViewById(R.id.btn_refresh)
     private val btnQuality: TextView = root.findViewById(R.id.btn_quality)
+    private val btnDanmakuCfg: TextView = root.findViewById(R.id.btn_danmaku_cfg)
     private val btnSubtitle: TextView = root.findViewById(R.id.btn_subtitle)
     private val btnAudio: TextView = root.findViewById(R.id.btn_audio)
     private val btnVideo: TextView = root.findViewById(R.id.btn_video)
@@ -74,6 +75,7 @@ class MobileVodController(
         btnSpeed = root.findViewById(R.id.btn_speed)
         btnAspect = root.findViewById(R.id.btn_aspect)
         btnLoop = root.findViewById(R.id.btn_loop)
+        btnDanmaku = root.findViewById(R.id.btn_danmaku)
         controlTop = root.findViewById(R.id.control_top)
         controlCenter = root.findViewById(R.id.control_center)
         controlBottom = root.findViewById(R.id.control_bottom)
@@ -154,6 +156,12 @@ class MobileVodController(
         btnRefresh.setOnClickListener { callbacks?.onRefresh() }
         btnLoop?.setOnClickListener { toggleLoop() }
         btnQuality.setOnClickListener { callbacks?.onQuality() }
+        btnDanmaku?.setOnClickListener { callbacks?.onDanmakuToggle() }
+        btnDanmaku?.setOnLongClickListener {
+            callbacks?.onDanmakuSettings()
+            true
+        }
+        btnDanmakuCfg.setOnClickListener { callbacks?.onDanmakuSettings() }
         btnSubtitle.setOnClickListener { showTracks(TrackKind.TEXT) }
         btnAudio.setOnClickListener { showTracks(TrackKind.AUDIO) }
         btnVideo.setOnClickListener { showTracks(TrackKind.VIDEO) }

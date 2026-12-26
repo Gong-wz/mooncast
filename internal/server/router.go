@@ -146,6 +146,12 @@ func NewRouter(h *Handler) http.Handler {
 				guest.Post("/subtitles/online/adopt", h.adoptOnlineSubtitle)
 				guest.Get("/subtitles/cached", h.listCachedSubtitles)
 				guest.Get("/subtitles/cached/{id}/content", h.getCachedSubtitleContent)
+
+				// 内置零配置弹幕引擎（读取偏好、自动匹配、手动搜索与分集列表）
+				guest.Get("/danmaku/prefs", h.getDanmakuPrefs)
+				guest.Get("/danmaku/match", h.matchDanmaku)
+				guest.Get("/danmaku/search", h.searchDanmaku)
+				guest.Get("/danmaku/episodes", h.listDanmakuEpisodes)
 			})
 		})
 
@@ -200,6 +206,11 @@ func NewRouter(h *Handler) http.Handler {
 			usr.Put("/skipmarks", h.upsertSkipMarks)
 			usr.Get("/subtitle-binding", h.getSubtitleBinding)
 			usr.Put("/subtitle-binding", h.upsertSubtitleBinding)
+
+			// 弹幕用户偏好与手动换源绑定（按 user_id 持久化，四端同步）
+			usr.Put("/danmaku/prefs", h.updateDanmakuPrefs)
+			usr.Post("/danmaku/bind", h.bindDanmaku)
+			usr.Delete("/danmaku/bind", h.unbindDanmaku)
 
 			// 共享观影房间（一起看）
 			usr.Post("/rooms", h.createRoom)

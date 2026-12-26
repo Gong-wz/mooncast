@@ -88,6 +88,12 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
 
     private lateinit var videoContainer: FrameLayout
     private lateinit var hudContainer: FrameLayout
+    private var danmakuOverlay: com.mooncast.player.danmaku.DanmakuOverlayView? = null
+    private var danmakuPrefs: com.mooncast.player.danmaku.DanmakuPrefs = com.mooncast.player.danmaku.DanmakuPrefs()
+    private var danmakuMeta: com.mooncast.player.danmaku.DanmakuMatchMeta? = null
+    private var danmakuEmptyReason: String = ""
+    private var danmakuLoadJob: Job? = null
+    private var danmakuLoadedKey: String = ""
 
     private var engine: PlayerEngine? = null
     private var engineSwitching = false
@@ -179,8 +185,19 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
         setContentView(CoreR.layout.activity_mooncast_player)
         videoContainer = findViewById(CoreR.id.video_container)
         hudContainer = findViewById(CoreR.id.hud_container)
+        danmakuOverlay = findViewById(CoreR.id.danmaku_overlay)
+        danmakuPrefs = prefs.getDanmakuPrefs()
+        danmakuOverlay?.setTvMode(true)
+        danmakuOverlay?.setPrefs(danmakuPrefs)
+        danmakuOverlay?.bindPlaybackProviders(
+            positionMs = { engine?.getCurrentPositionMs() ?: 0L },
+            isPlaying = { engine?.isPlaying() ?: false },
+            playbackSpeed = { engine?.getSpeed() ?: 1.0f }
+        )
 
         inflateHud()
+        tvHud?.setDanmakuEnabled(danmakuPrefs.enabled)
+        syncDanmakuPrefsFromServer()
         val hintName = episodeList.getOrNull(currentIndex)?.fileName
             ?: playInfo?.fileName.orEmpty()
         val kernel = selectPlaybackKernel(hintName, launchArgs.title)
@@ -800,6 +817,11 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
                 currentQualityKey = chosenQualityKey
                 applyStreamSource(chosenUrl, currentQualityKey, info)
                 loadCurrentStream(startPositionMs)
+                danmakuOverlay?.clearScreen()
+                danmakuLoadedKey = ""
+                if (danmakuPrefs.enabled) {
+                    loadDanmakuForCurrentEpisode(force = false)
+                }
             }.onFailure { err ->
                 if (err is CancellationException || gen != episodeLoadGen) return@onFailure
                 DiagnosticLog.e("play", "loadEpisodeAt failed gen=$gen targetIdx=$index", err)
@@ -1138,6 +1160,137 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
             fileName = playInfo?.fileName.orEmpty(),
             onAdopt = { adoptAndLoadSubtitle(it) }
         )
+    }
+
+    override fun onDanmakuToggle() {
+        val next = danmakuPrefs.copy(enabled = !danmakuPrefs.enabled).normalized()
+        applyDanmakuPrefs(next, persistServer = true)
+        tvHud?.showHint(if (next.enabled) "弹幕已开启" else "弹幕已关闭")
+        if (next.enabled && danmakuLoadedKey.isBlank()) {
+            loadDanmakuForCurrentEpisode(force = false)
+        }
+    }
+
+    override fun onDanmakuSettings() {
+        val queryTitle = launchArgs.title.ifBlank { currentTitle }
+        val mType = if (episodeList.size > 1) "tv" else ""
+        com.mooncast.app.tv.TvDanmakuDialog.show(
+            activity = this,
+            scope = lifecycleScope,
+            initialPrefs = danmakuPrefs,
+            meta = danmakuMeta,
+            emptyReason = danmakuEmptyReason,
+            defaultQuery = queryTitle,
+            onPrefsChanged = { updated ->
+                val wasEnabled = danmakuPrefs.enabled
+                applyDanmakuPrefs(updated, persistServer = true)
+                if (updated.enabled && (!wasEnabled || danmakuLoadedKey.isBlank())) {
+                    loadDanmakuForCurrentEpisode(force = false)
+                }
+            },
+            onSearchCandidates = { kw -> api.searchDanmaku(kw, mType) },
+            onBindCandidate = { cand ->
+                val durSec = ((engine?.getDurationMs() ?: 0L) / 1000L).toInt().coerceAtLeast(0)
+                val res = withContext(Dispatchers.IO) {
+                    api.bindDanmaku(
+                        mediaKey = danmakuMediaKey(),
+                        candidate = cand,
+                        episode = if (episodeList.size > 1) currentIndex + 1 else 0,
+                        durationSec = durSec
+                    )
+                }
+                danmakuMeta = res.meta
+                danmakuEmptyReason = res.emptyReason
+                if (res.matched && res.items.isNotEmpty()) {
+                    danmakuOverlay?.setComments(res.items, res.meta.offsetSec)
+                    if (!danmakuPrefs.enabled) {
+                        applyDanmakuPrefs(danmakuPrefs.copy(enabled = true), persistServer = true)
+                    }
+                    tvHud?.showHint("已切换弹幕：${cand.providerName} · ${cand.title}")
+                } else {
+                    danmakuOverlay?.setComments(emptyList(), 0f)
+                    tvHud?.showHint(res.emptyReason.ifBlank { "该源本集暂无弹幕" })
+                }
+            },
+            onResetAuto = {
+                val mk = danmakuMediaKey()
+                if (mk.isNotBlank()) {
+                    withContext(Dispatchers.IO) { api.unbindDanmaku(mk) }
+                }
+                danmakuLoadedKey = ""
+                loadDanmakuForCurrentEpisode(force = true)
+            }
+        )
+    }
+
+    private fun danmakuMediaKey(): String =
+        launchArgs.mediaKey.trim().ifBlank {
+            if (launchArgs.shareUrl.isNotBlank()) "share:${launchArgs.shareUrl.trim()}" else ""
+        }
+
+    private fun syncDanmakuPrefsFromServer() {
+        if (prefs.authToken.isBlank()) return
+        lifecycleScope.launch {
+            val remote = runCatching { withContext(Dispatchers.IO) { api.getDanmakuPrefs() } }.getOrNull()
+                ?: return@launch
+            applyDanmakuPrefs(remote, persistServer = false)
+            if (remote.enabled && danmakuLoadedKey.isBlank()) {
+                loadDanmakuForCurrentEpisode(force = false)
+            }
+        }
+    }
+
+    private fun applyDanmakuPrefs(next: com.mooncast.player.danmaku.DanmakuPrefs, persistServer: Boolean) {
+        val norm = next.normalized()
+        danmakuPrefs = norm
+        prefs.saveDanmakuPrefs(norm)
+        danmakuOverlay?.setPrefs(norm)
+        tvHud?.setDanmakuEnabled(norm.enabled)
+        if (persistServer && prefs.authToken.isNotBlank()) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching { api.saveDanmakuPrefs(norm) }
+            }
+        }
+    }
+
+    private fun loadDanmakuForCurrentEpisode(force: Boolean) {
+        if (!danmakuPrefs.enabled) return
+        val fileName = playInfo?.fileName?.ifBlank {
+            episodeList.getOrNull(currentIndex)?.fileName.orEmpty()
+        } ?: episodeList.getOrNull(currentIndex)?.fileName.orEmpty()
+        val title = launchArgs.title.ifBlank { currentTitle }
+        val mKey = danmakuMediaKey()
+        val reqKey = "$currentFid|$fileName|$currentIndex|$mKey"
+        if (!force && reqKey == danmakuLoadedKey) return
+        danmakuLoadedKey = reqKey
+        danmakuLoadJob?.cancel()
+        danmakuLoadJob = lifecycleScope.launch {
+            val durSec = ((engine?.getDurationMs() ?: 0L) / 1000L).toInt().coerceAtLeast(0)
+            val mType = if (episodeList.size > 1) "tv" else ""
+            val res = runCatching {
+                withContext(Dispatchers.IO) {
+                    api.matchDanmaku(
+                        title = title,
+                        fileName = fileName,
+                        mediaType = mType,
+                        episode = if (episodeList.size > 1) currentIndex + 1 else 0,
+                        durationSec = durSec,
+                        mediaKey = mKey,
+                        force = force
+                    )
+                }
+            }.getOrNull()
+            if (reqKey != danmakuLoadedKey) return@launch
+            if (res != null && res.matched && res.items.isNotEmpty()) {
+                danmakuMeta = res.meta
+                danmakuEmptyReason = ""
+                danmakuOverlay?.setComments(res.items, res.meta.offsetSec)
+            } else {
+                danmakuMeta = res?.meta
+                danmakuEmptyReason = res?.emptyReason.orEmpty().ifBlank { "暂未匹配到有效弹幕" }
+                danmakuOverlay?.setComments(emptyList(), 0f)
+            }
+        }
     }
 
     override fun onPrev() {

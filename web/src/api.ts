@@ -8,6 +8,10 @@ import type {
   CacheClearScope,
   CachedSubtitleRec,
   CloudSubtitle,
+  DanmakuEpisodeCandidate,
+  DanmakuMatchResponse,
+  DanmakuPrefs,
+  DanmakuSearchCandidate,
   DoubanCategoryResponse,
   DoubanHomeResponse,
   InspectResult,
@@ -623,6 +627,69 @@ export const api = {
     request<{ confirmed: boolean }>('/api/v1/auth/tv-qr/confirm', {
       method: 'POST',
       body: JSON.stringify({ code }),
+    }),
+
+  // 内置零配置弹幕引擎 API
+  getDanmakuPrefs: () => request<DanmakuPrefs>('/api/v1/danmaku/prefs'),
+  saveDanmakuPrefs: (prefs: Partial<DanmakuPrefs>) =>
+    request<DanmakuPrefs>('/api/v1/danmaku/prefs', {
+      method: 'PUT',
+      body: JSON.stringify(prefs),
+    }),
+  matchDanmaku: (params: {
+    title?: string;
+    file_name?: string;
+    media_type?: string;
+    year?: number | string;
+    season?: number;
+    episode?: number;
+    duration_sec?: number;
+    media_key?: string;
+    force?: boolean;
+  }, signal?: AbortSignal) => {
+    const qs = new URLSearchParams();
+    if (params.title) qs.set('title', params.title);
+    if (params.file_name) qs.set('file_name', params.file_name);
+    if (params.media_type) qs.set('media_type', params.media_type);
+    if (params.year) qs.set('year', String(params.year));
+    if (params.season && params.season > 0) qs.set('season', String(params.season));
+    if (params.episode && params.episode > 0) qs.set('episode', String(params.episode));
+    if (params.duration_sec && params.duration_sec > 0) qs.set('duration_sec', String(Math.round(params.duration_sec)));
+    if (params.media_key) qs.set('media_key', params.media_key);
+    if (params.force) qs.set('force', '1');
+    return request<DanmakuMatchResponse>(
+      `/api/v1/danmaku/match?${qs.toString()}`,
+      signal ? { signal } : undefined
+    );
+  },
+  searchDanmaku: (kw: string, mediaType?: string) => {
+    const qs = new URLSearchParams({ kw });
+    if (mediaType) qs.set('media_type', mediaType);
+    return request<{ items: DanmakuSearchCandidate[] }>(`/api/v1/danmaku/search?${qs.toString()}`);
+  },
+  listDanmakuEpisodes: (provider: string, externalId: string) =>
+    request<{ items: DanmakuEpisodeCandidate[] }>(
+      `/api/v1/danmaku/episodes?provider=${encodeURIComponent(provider)}&external_id=${encodeURIComponent(externalId)}`
+    ),
+  bindDanmaku: (payload: {
+    media_key?: string;
+    provider: string;
+    external_id: string;
+    title?: string;
+    media_type?: string;
+    year?: number;
+    season?: number;
+    episode?: number;
+    duration_sec?: number;
+    offset_sec?: number;
+  }) =>
+    request<DanmakuMatchResponse>('/api/v1/danmaku/bind', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  unbindDanmaku: (mediaKey: string) =>
+    request<{ unbound: boolean }>(`/api/v1/danmaku/bind?media_key=${encodeURIComponent(mediaKey)}`, {
+      method: 'DELETE',
     }),
 };
 

@@ -159,6 +159,27 @@ class PrefsStore(context: Context) {
         get() = plainPrefs.getLong(KEY_SUB_OFFSET, 0L)
         set(value) = plainPrefs.edit().putLong(KEY_SUB_OFFSET, value).apply()
 
+    fun getDanmakuPrefs(): com.mooncast.player.danmaku.DanmakuPrefs {
+        return com.mooncast.player.danmaku.DanmakuPrefs(
+            enabled = plainPrefs.getBoolean(KEY_DANMAKU_ENABLED, false),
+            fontScale = plainPrefs.getFloat(KEY_DANMAKU_FONT_SCALE, 1.0f),
+            speed = plainPrefs.getFloat(KEY_DANMAKU_SPEED, 1.0f),
+            opacity = plainPrefs.getFloat(KEY_DANMAKU_OPACITY, 0.8f),
+            area = plainPrefs.getFloat(KEY_DANMAKU_AREA, 0.5f)
+        ).normalized()
+    }
+
+    fun saveDanmakuPrefs(p: com.mooncast.player.danmaku.DanmakuPrefs) {
+        val norm = p.normalized()
+        plainPrefs.edit()
+            .putBoolean(KEY_DANMAKU_ENABLED, norm.enabled)
+            .putFloat(KEY_DANMAKU_FONT_SCALE, norm.fontScale)
+            .putFloat(KEY_DANMAKU_SPEED, norm.speed)
+            .putFloat(KEY_DANMAKU_OPACITY, norm.opacity)
+            .putFloat(KEY_DANMAKU_AREA, norm.area)
+            .apply()
+    }
+
     var hdmiPassthrough: Boolean
         get() = plainPrefs.getBoolean(KEY_HDMI_PASSTHROUGH, false)
         set(value) = plainPrefs.edit().putBoolean(KEY_HDMI_PASSTHROUGH, value).apply()
@@ -271,6 +292,11 @@ class PrefsStore(context: Context) {
         private const val KEY_DECODE_AUTO_MIGRATED = "decode_mode_auto_migrated_v153"
         private const val KEY_PROXY_THREADS = "proxy_threads"
         private const val KEY_DEFAULT_QUALITY = "default_quality"
+        private const val KEY_DANMAKU_ENABLED = "danmaku_enabled"
+        private const val KEY_DANMAKU_FONT_SCALE = "danmaku_font_scale"
+        private const val KEY_DANMAKU_SPEED = "danmaku_speed"
+        private const val KEY_DANMAKU_OPACITY = "danmaku_opacity"
+        private const val KEY_DANMAKU_AREA = "danmaku_area"
 
         fun normalizeDefaultQuality(raw: String?): String {
             return when (raw?.trim()?.lowercase()) {

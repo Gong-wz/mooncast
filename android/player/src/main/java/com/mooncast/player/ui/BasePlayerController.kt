@@ -46,6 +46,8 @@ abstract class BasePlayerController(
         fun onRotate()
         fun onNeedMpv(track: TrackItem)
         fun onSubtitleSearch() {}
+        fun onDanmakuToggle() {}
+        fun onDanmakuSettings() {}
         fun onPrev() {}
         fun onNext() {}
         fun onPlaybackProgress(positionMs: Long, durationMs: Long) {}
@@ -80,6 +82,7 @@ abstract class BasePlayerController(
     protected var btnSpeed: TextView? = null
     protected var btnAspect: TextView? = null
     protected var btnLoop: TextView? = null
+    protected var btnDanmaku: TextView? = null
     protected var controlTop: View? = null
     protected var controlCenter: View? = null
     protected var controlBottom: View? = null
@@ -221,6 +224,12 @@ abstract class BasePlayerController(
     }
 
     fun isLocked(): Boolean = locked
+
+    fun setDanmakuEnabled(enabled: Boolean) {
+        btnDanmaku?.text = activity.getString(
+            if (enabled) R.string.player_danmaku_on else R.string.player_danmaku_off
+        )
+    }
 
     fun setHudVisible(visible: Boolean) {
         if (locked && visible.not()) {

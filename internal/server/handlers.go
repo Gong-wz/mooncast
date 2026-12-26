@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 	"golang.org/x/crypto/bcrypt"
 
+	"mooncast/internal/danmaku"
 	"mooncast/internal/database"
 	"mooncast/internal/domain"
 	"mooncast/internal/douban"
@@ -57,6 +58,7 @@ type Handler struct {
 	lifecycle *lifecycle.Service
 	tracker   *tracker.Scheduler
 	subtitle  *subtitle.Service
+	danmaku   *danmaku.Service
 	roomHub      *room.Hub
 	logMgr       *logger.Manager
 	log          *slog.Logger
@@ -111,6 +113,7 @@ func NewHandler(
 		lifecycle: lc,
 		tracker:   tr,
 		subtitle:  sub,
+		danmaku:   danmaku.NewService(dataDir, log),
 		roomHub:      roomHub,
 		logMgr:       logMgr,
 		log:          log,

@@ -86,6 +86,16 @@
             android:text="@string/player_quality" />
 
         <TextView
+            android:id="@+id/btn_danmaku"
+            style="@style/ControlActionText"
+            android:text="@string/player_danmaku_off" />
+
+        <TextView
+            android:id="@+id/btn_danmaku_cfg"
+            style="@style/ControlActionText"
+            android:text="@string/player_danmaku_cfg" />
+
+        <TextView
             android:id="@+id/btn_subtitle"
             style="@style/ControlActionText"
             android:text="@string/player_subtitle" />

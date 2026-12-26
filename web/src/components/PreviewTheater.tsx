@@ -36,6 +36,8 @@ import {
   Gauge,
   Upload,
   ArrowLeft,
+  MessageSquareText,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { api, ApiError, formatBytes } from '../api';
 import { useViewport } from '../hooks/useViewport';
@@ -43,6 +45,10 @@ import { copyToClipboard } from '../utils/clipboard';
 import type {
   CachedSubtitleRec,
   CloudSubtitle,
+  CompactDanmakuItem,
+  DanmakuMatchMeta,
+  DanmakuPrefs,
+  DanmakuSearchCandidate,
   MediaEpisode,
   OnlineSubtitleCandidate,
   PlayResponse,
@@ -86,6 +92,33 @@ import {
   type SubtitleStylePrefs,
 } from './SubtitleToolsPanel';
 import { MacSegmented } from './MacControls';
+import { DanmakuCanvas } from './DanmakuCanvas';
+import { DanmakuSettingsPopover } from './DanmakuSettingsPopover';
+
+const DEFAULT_DANMAKU_PREFS: DanmakuPrefs = {
+  enabled: false,
+  font_scale: 1.0,
+  speed: 1.0,
+  opacity: 0.8,
+  area: 0.5,
+};
+
+function loadLocalDanmakuPrefs(): DanmakuPrefs {
+  try {
+    const raw = localStorage.getItem('mooncast.danmaku.prefs');
+    if (!raw) return DEFAULT_DANMAKU_PREFS;
+    const parsed = JSON.parse(raw) as Partial<DanmakuPrefs>;
+    return {
+      enabled: Boolean(parsed.enabled),
+      font_scale: typeof parsed.font_scale === 'number' ? Math.min(1.5, Math.max(0.7, parsed.font_scale)) : 1.0,
+      speed: typeof parsed.speed === 'number' ? Math.min(2.0, Math.max(0.5, parsed.speed)) : 1.0,
+      opacity: typeof parsed.opacity === 'number' ? Math.min(1.0, Math.max(0.2, parsed.opacity)) : 0.8,
+      area: typeof parsed.area === 'number' && [0.25, 0.5, 0.75, 1.0].includes(parsed.area) ? parsed.area : 0.5,
+    };
+  } catch {
+    return DEFAULT_DANMAKU_PREFS;
+  }
+}
 
 export interface TheaterInput {
   mode: 'preview' | 'library';
@@ -141,7 +174,7 @@ interface SubtitleOption {
 }
 
 type FitMode = 'contain' | 'cover' | 'fill';
-type ActivePopover = null | 'quality' | 'rate' | 'episodes' | 'subtitle';
+type ActivePopover = null | 'quality' | 'rate' | 'episodes' | 'subtitle' | 'danmaku';
 
 const RATE_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
 
@@ -259,10 +292,21 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
   const isDrawerPopover = isCompactLandscape || (vp.isTabletOrMobile && isImmersiveLandscape);
   const [scrubPct, setScrubPct] = useState<number | null>(null);
   const isSubtitlePanelOpen = openPopover === 'subtitle';
+  const isDanmakuPanelOpen = openPopover === 'danmaku';
   const isRightDrawer = isDrawerPopover || (isSubtitlePanelOpen && !isMobilePortrait);
   const showBottomControls = !isSubtitlePanelOpen && (controlsVisible || openPopover !== null || scrubPct !== null);
   const scrubPctRef = useRef<number | null>(null);
   const [showHotkeys, setShowHotkeys] = useState(false);
+
+  // Built-in Zero-Config Danmaku State (persisted per user_id + local fallback)
+  const [danmakuPrefs, setDanmakuPrefs] = useState<DanmakuPrefs>(() => loadLocalDanmakuPrefs());
+  const [danmakuItems, setDanmakuItems] = useState<CompactDanmakuItem[]>([]);
+  const [danmakuMeta, setDanmakuMeta] = useState<DanmakuMatchMeta | null>(null);
+  const [danmakuEmptyReason, setDanmakuEmptyReason] = useState<string>('');
+  const [danmakuLoading, setDanmakuLoading] = useState(false);
+  const [danmakuReloadSeq, setDanmakuReloadSeq] = useState(0);
+  const danmakuSaveTimerRef = useRef<number | null>(null);
+  const danmakuFetchKeyRef = useRef<string>('');
 
   // Playback state
   const [paused, setPaused] = useState(true);
@@ -882,6 +926,220 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
     },
     [adoptingUrl, applySubtitleOption, currentFid, input.title, onNotify, playData.file_name]
   );
+
+  // ---- 内置零配置弹幕引擎：加载用户偏好、开关持久化、按需拉取与手选换源 ----
+  useEffect(() => {
+    if (!user.authenticated) return;
+    let cancelled = false;
+    api
+      .getDanmakuPrefs()
+      .then((serverPrefs) => {
+        if (cancelled || !serverPrefs) return;
+        const merged: DanmakuPrefs = {
+          enabled: Boolean(serverPrefs.enabled),
+          font_scale: serverPrefs.font_scale || 1.0,
+          speed: serverPrefs.speed || 1.0,
+          opacity: serverPrefs.opacity || 0.8,
+          area: serverPrefs.area || 0.5,
+        };
+        setDanmakuPrefs(merged);
+        try {
+          localStorage.setItem('mooncast.danmaku.prefs', JSON.stringify(merged));
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user.authenticated]);
+
+  const updateDanmakuPrefs = useCallback(
+    (patch: Partial<DanmakuPrefs>, immediate = false) => {
+      setDanmakuPrefs((prev) => {
+        const next: DanmakuPrefs = { ...prev, ...patch };
+        try {
+          localStorage.setItem('mooncast.danmaku.prefs', JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        if (user.authenticated) {
+          if (danmakuSaveTimerRef.current !== null) {
+            window.clearTimeout(danmakuSaveTimerRef.current);
+            danmakuSaveTimerRef.current = null;
+          }
+          const saveNow = () => {
+            api.saveDanmakuPrefs(next).catch(() => {});
+          };
+          if (immediate) {
+            saveNow();
+          } else {
+            danmakuSaveTimerRef.current = window.setTimeout(saveNow, 260);
+          }
+        }
+        return next;
+      });
+    },
+    [user.authenticated]
+  );
+
+  const toggleDanmakuEnabled = useCallback(() => {
+    setDanmakuPrefs((prev) => {
+      const nextEnabled = !prev.enabled;
+      const next: DanmakuPrefs = { ...prev, enabled: nextEnabled };
+      try {
+        localStorage.setItem('mooncast.danmaku.prefs', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      if (user.authenticated) {
+        api.saveDanmakuPrefs(next).catch(() => {});
+      }
+      flashOSD(nextEnabled ? '弹幕已开启' : '弹幕已关闭');
+      return next;
+    });
+  }, [user.authenticated]);
+
+  const currentDanmakuContext = useMemo(() => {
+    const libEp = input.episodes?.find((e) => e.quark_fid === currentFid);
+    const epCount = Math.max(input.episodes?.length || 0, input.shareEpisodes?.length || 0);
+    const mediaType =
+      input.session?.media_type === 'tv' || epCount > 1 || (libEp && libEp.episode_num > 0 && epCount > 1)
+        ? 'tv'
+        : 'movie';
+    return {
+      title: input.title,
+      fileName: playData.file_name || '',
+      mediaType,
+      season: libEp?.season_num || 0,
+      episode: libEp?.episode_num || 0,
+    };
+  }, [currentFid, input.episodes, input.session?.media_type, input.shareEpisodes?.length, input.title, playData.file_name]);
+
+  // 仅当弹幕处于开启状态时按需自动匹配拉取；关闭状态下 0 网络请求
+  useEffect(() => {
+    if (!danmakuPrefs.enabled) {
+      setDanmakuLoading(false);
+      return;
+    }
+    const durBucket = duration > 60 ? Math.round(duration / 30) * 30 : 0;
+    const reqKey = `${currentFid}|${currentDanmakuContext.fileName}|${mediaKey}|${danmakuReloadSeq}`;
+    if (danmakuFetchKeyRef.current === reqKey && danmakuItems.length > 0 && danmakuReloadSeq === 0) {
+      return;
+    }
+    danmakuFetchKeyRef.current = reqKey;
+
+    const ac = new AbortController();
+    setDanmakuLoading(true);
+    setDanmakuEmptyReason('');
+    api
+      .matchDanmaku(
+        {
+          title: currentDanmakuContext.title,
+          file_name: currentDanmakuContext.fileName,
+          media_type: currentDanmakuContext.mediaType,
+          season: currentDanmakuContext.season,
+          episode: currentDanmakuContext.episode,
+          duration_sec: durBucket > 0 ? duration : 0,
+          media_key: mediaKey,
+          force: danmakuReloadSeq > 0,
+        },
+        ac.signal
+      )
+      .then((res) => {
+        if (ac.signal.aborted) return;
+        if (res.matched && Array.isArray(res.items) && res.items.length > 0) {
+          setDanmakuItems(res.items);
+          setDanmakuMeta(res.meta || null);
+          setDanmakuEmptyReason('');
+        } else {
+          setDanmakuItems([]);
+          setDanmakuMeta(res.meta || null);
+          setDanmakuEmptyReason(res.empty_reason || '暂未匹配到有效弹幕');
+        }
+      })
+      .catch((err: unknown) => {
+        if (ac.signal.aborted) return;
+        setDanmakuItems([]);
+        setDanmakuEmptyReason(err instanceof Error ? err.message : '弹幕拉取失败');
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setDanmakuLoading(false);
+      });
+
+    return () => {
+      ac.abort();
+    };
+    // 刻意不把 duration 细粒度变化加入依赖，仅切集/开关/手动刷新时拉取
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [danmakuPrefs.enabled, currentFid, currentDanmakuContext.fileName, currentDanmakuContext.title, mediaKey, danmakuReloadSeq]);
+
+  const handleBindDanmaku = useCallback(
+    async (cand: DanmakuSearchCandidate) => {
+      if (!user.authenticated) {
+        onRequireAuth();
+        throw new Error('请先登录后切换并绑定弹幕源');
+      }
+      setDanmakuLoading(true);
+      try {
+        const res = await api.bindDanmaku({
+          media_key: mediaKey,
+          provider: cand.provider,
+          external_id: cand.external_id,
+          title: cand.title,
+          media_type: cand.media_type || currentDanmakuContext.mediaType,
+          year: cand.year,
+          season: currentDanmakuContext.season,
+          episode: currentDanmakuContext.episode,
+          duration_sec: duration > 0 ? Math.round(duration) : 0,
+        });
+        if (res.matched && res.items?.length) {
+          setDanmakuItems(res.items);
+          setDanmakuMeta(res.meta || null);
+          setDanmakuEmptyReason('');
+          if (!danmakuPrefs.enabled) {
+            updateDanmakuPrefs({ enabled: true }, true);
+          }
+          flashOSD(`已切换弹幕：${cand.provider_name || cand.provider} · ${cand.title}`);
+        } else {
+          setDanmakuItems([]);
+          setDanmakuMeta(res.meta || null);
+          setDanmakuEmptyReason(res.empty_reason || '该源本集暂无弹幕');
+          onNotify(res.empty_reason || '该源本集暂无弹幕', 'error');
+        }
+      } finally {
+        setDanmakuLoading(false);
+      }
+    },
+    [
+      currentDanmakuContext.episode,
+      currentDanmakuContext.mediaType,
+      currentDanmakuContext.season,
+      danmakuPrefs.enabled,
+      duration,
+      mediaKey,
+      onNotify,
+      onRequireAuth,
+      updateDanmakuPrefs,
+      user.authenticated,
+    ]
+  );
+
+  const handleResetDanmakuAuto = useCallback(async () => {
+    if (!user.authenticated || !mediaKey) return;
+    await api.unbindDanmaku(mediaKey);
+    danmakuFetchKeyRef.current = '';
+    setDanmakuReloadSeq((s) => s + 1);
+    flashOSD('已恢复自动匹配弹幕');
+  }, [mediaKey, user.authenticated]);
+
+  // 切集时立即清空旧弹幕画面，避免短暂串集
+  useEffect(() => {
+    setDanmakuItems([]);
+    setDanmakuMeta(null);
+    danmakuFetchKeyRef.current = '';
+  }, [currentFid]);
 
   // 打开/切换视频时查询关联记忆（入口指定字幕 > 云端记忆 > localStorage）
   useEffect(() => {
@@ -2201,6 +2459,12 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
               }}
               className="w-full h-full mooncast-video"
             />
+            <DanmakuCanvas
+              videoRef={videoRef}
+              items={danmakuItems}
+              prefs={danmakuPrefs}
+              offsetSec={danmakuMeta?.offset_sec || 0}
+            />
             <SubtitleOverlay
               videoRef={videoRef}
               rawVtt={activeRawVtt}
@@ -2605,8 +2869,8 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
                         : `absolute top-0 bottom-0 right-0 z-30 w-[320px] max-w-[82vw] border-l border-white/15 text-white shadow-2xl flex flex-col overflow-hidden ${
                             isNativeFullscreen ? 'bg-black/92' : 'bg-black/88 backdrop-blur-2xl'
                           }`
-                      : isMobilePortrait && isSubtitlePanelOpen
-                      ? `fixed inset-x-2.5 bottom-2.5 z-50 max-h-[60dvh] rounded-2xl border border-white/15 text-white shadow-2xl flex flex-col overflow-hidden ${
+                      : isMobilePortrait && (isSubtitlePanelOpen || isDanmakuPanelOpen)
+                      ? `fixed inset-x-2.5 bottom-2.5 z-50 max-h-[68dvh] rounded-2xl border border-white/15 text-white shadow-2xl flex flex-col overflow-hidden ${
                           isNativeFullscreen ? 'bg-black/94' : 'bg-black/92 backdrop-blur-2xl'
                         }`
                       : isMobilePortrait
@@ -3047,6 +3311,25 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
                       )}
                     </div>
                   )}
+                  {openPopover === 'danmaku' && (
+                    <DanmakuSettingsPopover
+                      prefs={danmakuPrefs}
+                      loading={danmakuLoading}
+                      meta={danmakuMeta}
+                      emptyReason={danmakuEmptyReason}
+                      defaultQuery={input.title}
+                      mediaType={currentDanmakuContext.mediaType}
+                      authenticated={user.authenticated}
+                      onChangePrefs={(patch) => updateDanmakuPrefs(patch)}
+                      onBindCandidate={handleBindDanmaku}
+                      onResetAuto={handleResetDanmakuAuto}
+                      onRefresh={() => {
+                        danmakuFetchKeyRef.current = '';
+                        setDanmakuReloadSeq((s) => s + 1);
+                      }}
+                      onClose={() => setOpenPopover(null)}
+                    />
+                  )}
                 </motion.div>
               )}
             </AnimatePresence>
@@ -3133,6 +3416,29 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
                       >
                         {rate}x
                       </button>
+                      <div className="inline-flex items-center rounded-md overflow-hidden bg-white/15">
+                        <button
+                          type="button"
+                          onClick={toggleDanmakuEnabled}
+                          title={danmakuPrefs.enabled ? '关闭弹幕' : '开启弹幕'}
+                          className={`px-1.5 py-0.5 text-[10px] font-medium inline-flex items-center gap-0.5 whitespace-nowrap cursor-pointer transition-colors ${
+                            danmakuPrefs.enabled ? 'bg-[#0A84FF] text-white' : 'text-white'
+                          }`}
+                        >
+                          <MessageSquareText className="w-3 h-3" />
+                          弹幕
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => togglePopover('danmaku')}
+                          title="弹幕设置"
+                          className={`px-1 py-0.5 border-l border-white/15 cursor-pointer transition-colors ${
+                            openPopover === 'danmaku' ? 'bg-[#0A84FF] text-white' : 'text-white/80 hover:bg-white/15'
+                          }`}
+                        >
+                          <SlidersHorizontal className="w-2.5 h-2.5" />
+                        </button>
+                      </div>
                       <button
                         type="button"
                         onClick={() => togglePopover('subtitle')}
@@ -3308,6 +3614,33 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
                         >
                           {rate}x
                         </button>
+                        <div className="inline-flex items-center rounded-lg overflow-hidden bg-white/10">
+                          <button
+                            type="button"
+                            onClick={toggleDanmakuEnabled}
+                            title={danmakuPrefs.enabled ? '关闭弹幕' : '开启弹幕'}
+                            className={`px-2 py-0.5 text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                              danmakuPrefs.enabled
+                                ? 'bg-[#0A84FF] text-white'
+                                : 'hover:bg-white/20 text-white'
+                            }`}
+                          >
+                            <MessageSquareText className="w-3 h-3" />
+                            弹幕
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => togglePopover('danmaku')}
+                            title="弹幕设置"
+                            className={`px-1.5 py-0.5 border-l border-white/15 cursor-pointer transition-colors ${
+                              openPopover === 'danmaku'
+                                ? 'bg-[#0A84FF] text-white'
+                                : 'text-white/80 hover:bg-white/20'
+                            }`}
+                          >
+                            <SlidersHorizontal className="w-3 h-3" />
+                          </button>
+                        </div>
                         <button
                           type="button"
                           onClick={() => togglePopover('subtitle')}
@@ -3456,6 +3789,35 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
                         <Gauge className="w-3 h-3" />
                         {rate}x
                       </button>
+
+                      {/* In-player Danmaku Toggle + Settings Popover Button (Bilibili Style) */}
+                      <div className="inline-flex items-center rounded-lg overflow-hidden bg-white/10">
+                        <button
+                          type="button"
+                          onClick={toggleDanmakuEnabled}
+                          title={danmakuPrefs.enabled ? '点击关闭弹幕' : '点击开启弹幕'}
+                          className={`px-2 py-1 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                            danmakuPrefs.enabled
+                              ? 'bg-[#0A84FF] text-white'
+                              : 'hover:bg-white/20 text-white'
+                          }`}
+                        >
+                          <MessageSquareText className="w-3.5 h-3.5" />
+                          弹幕
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => togglePopover('danmaku')}
+                          title="弹幕设置（字体/速度/透明度/区域/换弹幕）"
+                          className={`px-1.5 py-1 border-l border-white/15 cursor-pointer transition-colors ${
+                            openPopover === 'danmaku'
+                              ? 'bg-[#0A84FF] text-white'
+                              : 'text-white/80 hover:bg-white/20'
+                          }`}
+                        >
+                          <SlidersHorizontal className="w-3 h-3" />
+                        </button>
+                      </div>
 
                       {/* In-player Multi-Subtitle Popover Button */}
                       <button

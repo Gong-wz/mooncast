@@ -790,4 +790,84 @@ class MoonCastApiClient(
     }
 
     private fun encode(v: String): String = URLEncoder.encode(v, "UTF-8")
+
+    // ---- 内置零配置弹幕引擎 API ----
+
+    fun getDanmakuPrefs(): com.mooncast.player.danmaku.DanmakuPrefs {
+        val raw = requestJson("GET", "/api/v1/danmaku/prefs", timeoutSeconds = 10)
+        return com.mooncast.player.danmaku.DanmakuCompactParser.parsePrefs(raw as? JSONObject)
+    }
+
+    fun saveDanmakuPrefs(p: com.mooncast.player.danmaku.DanmakuPrefs): com.mooncast.player.danmaku.DanmakuPrefs {
+        val norm = p.normalized()
+        val body = JSONObject()
+            .put("enabled", norm.enabled)
+            .put("font_scale", norm.fontScale.toDouble())
+            .put("speed", norm.speed.toDouble())
+            .put("opacity", norm.opacity.toDouble())
+            .put("area", norm.area.toDouble())
+        val raw = requestJson("PUT", "/api/v1/danmaku/prefs", body = body, timeoutSeconds = 10)
+        return com.mooncast.player.danmaku.DanmakuCompactParser.parsePrefs(raw as? JSONObject)
+    }
+
+    fun matchDanmaku(
+        title: String,
+        fileName: String,
+        mediaType: String,
+        year: Int = 0,
+        season: Int = 0,
+        episode: Int = 0,
+        durationSec: Int = 0,
+        mediaKey: String = "",
+        force: Boolean = false
+    ): com.mooncast.player.danmaku.DanmakuMatchResult {
+        val qs = buildList {
+            if (title.isNotBlank()) add("title=${encode(title)}")
+            if (fileName.isNotBlank()) add("file_name=${encode(fileName)}")
+            if (mediaType.isNotBlank()) add("media_type=${encode(mediaType)}")
+            if (year > 0) add("year=$year")
+            if (season > 0) add("season=$season")
+            if (episode > 0) add("episode=$episode")
+            if (durationSec > 0) add("duration_sec=$durationSec")
+            if (mediaKey.isNotBlank()) add("media_key=${encode(mediaKey)}")
+            if (force) add("force=1")
+        }.joinToString("&")
+        val raw = requestJson("GET", "/api/v1/danmaku/match?$qs", timeoutSeconds = 20)
+        return com.mooncast.player.danmaku.DanmakuCompactParser.parseMatchResponse(raw as? JSONObject)
+    }
+
+    fun searchDanmaku(kw: String, mediaType: String = ""): List<com.mooncast.player.danmaku.DanmakuCandidate> {
+        val qs = buildList {
+            add("kw=${encode(kw)}")
+            if (mediaType.isNotBlank()) add("media_type=${encode(mediaType)}")
+        }.joinToString("&")
+        val raw = requestJson("GET", "/api/v1/danmaku/search?$qs", timeoutSeconds = 15) as? JSONObject
+        return com.mooncast.player.danmaku.DanmakuCompactParser.parseCandidates(raw?.optJSONArray("items"))
+    }
+
+    fun bindDanmaku(
+        mediaKey: String,
+        candidate: com.mooncast.player.danmaku.DanmakuCandidate,
+        season: Int = 0,
+        episode: Int = 0,
+        durationSec: Int = 0
+    ): com.mooncast.player.danmaku.DanmakuMatchResult {
+        val body = JSONObject()
+            .put("media_key", mediaKey)
+            .put("provider", candidate.provider)
+            .put("external_id", candidate.externalId)
+            .put("title", candidate.title)
+            .put("media_type", candidate.mediaType)
+            .put("year", candidate.year)
+            .put("season", season)
+            .put("episode", episode)
+            .put("duration_sec", durationSec)
+        val raw = requestJson("POST", "/api/v1/danmaku/bind", body = body, timeoutSeconds = 20)
+        return com.mooncast.player.danmaku.DanmakuCompactParser.parseMatchResponse(raw as? JSONObject)
+    }
+
+    fun unbindDanmaku(mediaKey: String) {
+        if (mediaKey.isBlank()) return
+        requestJson("DELETE", "/api/v1/danmaku/bind?media_key=${encode(mediaKey)}", timeoutSeconds = 10)
+    }
 }
