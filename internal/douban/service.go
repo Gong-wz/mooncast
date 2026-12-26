@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +32,10 @@ const (
 
 	posterUA      = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36"
 	posterReferer = "https://movie.douban.com/"
+
+	posterCacheMaxBytes   int64 = 500 << 20 // 500 MB 海报本地缓存硬上限
+	posterCacheTrimBytes  int64 = 400 << 20 // 超限时淘汰最旧文件至 400 MB
+	posterPruneMinSpacing       = 2 * time.Minute
 
 	pageSize           = 24
 	cacheOKTTL         = 30 * time.Minute
@@ -113,6 +118,9 @@ type Service struct {
 	mu       sync.RWMutex
 	cache    map[string]cacheEntry
 	inflight map[string]*inflightCall
+
+	posterPruneMu   sync.Mutex
+	lastPosterPrune time.Time
 }
 
 func NewService(dataDir string, log *slog.Logger) *Service {
@@ -728,6 +736,8 @@ func (s *Service) ServePoster(w http.ResponseWriter, r *http.Request, rawURL str
 		}
 		if werr := httpx.WriteFileAtomic(cachePath, res.data, 0o600); werr != nil && s.log != nil {
 			s.log.Warn("write douban poster cache failed", "file", filepath.Base(cachePath), "err", werr)
+		} else {
+			s.maybePrunePosterCache()
 		}
 		return res, nil
 	})
@@ -738,4 +748,69 @@ func (s *Service) ServePoster(w http.ResponseWriter, r *http.Request, rawURL str
 	}
 	res := val.(*fetchedPoster)
 	writePosterResponse(w, res.data, res.contentType)
+}
+
+func (s *Service) maybePrunePosterCache() {
+	now := time.Now()
+	s.posterPruneMu.Lock()
+	if !s.lastPosterPrune.IsZero() && now.Sub(s.lastPosterPrune) < posterPruneMinSpacing {
+		s.posterPruneMu.Unlock()
+		return
+	}
+	s.lastPosterPrune = now
+	s.posterPruneMu.Unlock()
+
+	go s.prunePosterCacheNow(posterCacheMaxBytes, posterCacheTrimBytes)
+}
+
+func (s *Service) prunePosterCacheNow(maxBytes, targetBytes int64) {
+	if s == nil || s.posterDir == "" || maxBytes <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(s.posterDir)
+	if err != nil {
+		return
+	}
+	type fileMeta struct {
+		path    string
+		size    int64
+		modTime time.Time
+	}
+	var files []fileMeta
+	var total int64
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		info, ierr := ent.Info()
+		if ierr != nil {
+			continue
+		}
+		sz := info.Size()
+		total += sz
+		files = append(files, fileMeta{
+			path:    filepath.Join(s.posterDir, ent.Name()),
+			size:    sz,
+			modTime: info.ModTime(),
+		})
+	}
+	if total <= maxBytes {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].modTime.Before(files[j].modTime)
+	})
+	removed := 0
+	for _, f := range files {
+		if total <= targetBytes {
+			break
+		}
+		if os.Remove(f.path) == nil {
+			total -= f.size
+			removed++
+		}
+	}
+	if removed > 0 && s.log != nil {
+		s.log.Info("豆瓣海报本地缓存超限已自动淘汰旧文件", "removed", removed, "remain_bytes", total)
+	}
 }

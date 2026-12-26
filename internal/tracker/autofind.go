@@ -28,9 +28,9 @@ const (
 )
 
 const (
-	autoFindMaxInspect        = 6
+	autoFindMaxInspect        = 3
 	autoFindMaxAccepted       = 3
-	autoFindProactiveCoolDown = 30 * time.Minute
+	autoFindProactiveCoolDown = 6 * time.Hour
 )
 
 type episodeState struct {
@@ -289,6 +289,10 @@ func (s *Scheduler) autoFindQueries(ctx context.Context, sub *database.TVSubscri
 }
 
 func (s *Scheduler) loadExistingEpisodeState(ctx context.Context, sub *database.TVSubscription) episodeState {
+	return s.loadExistingEpisodeStateWithItems(ctx, sub, nil)
+}
+
+func (s *Scheduler) loadExistingEpisodeStateWithItems(ctx context.Context, sub *database.TVSubscription, preloaded []trackedFileItem) episodeState {
 	st := newEpisodeState()
 	if sub == nil {
 		return st
@@ -305,25 +309,29 @@ func (s *Scheduler) loadExistingEpisodeState(ctx context.Context, sub *database.
 			}
 		}
 	}
-	dirFID := strings.TrimSpace(sub.TargetDirFID)
-	if dirFID == "" && sub.MediaItemID > 0 {
-		if item, err := s.db.GetMediaItem(ctx, sub.MediaItemID); err == nil && item != nil {
-			dirFID = strings.TrimSpace(item.QuarkDirFID)
+	items := preloaded
+	if items == nil {
+		dirFID := strings.TrimSpace(sub.TargetDirFID)
+		if dirFID == "" && sub.MediaItemID > 0 {
+			if item, err := s.db.GetMediaItem(ctx, sub.MediaItemID); err == nil && item != nil {
+				dirFID = strings.TrimSpace(item.QuarkDirFID)
+			}
+		}
+		if dirFID != "" && s.quark != nil {
+			if fetched, _, err := s.listDirTreeRecursive(ctx, dirFID, "", 0); err == nil {
+				items = fetched
+			}
 		}
 	}
-	if dirFID != "" && s.quark != nil {
-		if items, _, err := s.listDirTreeRecursive(ctx, dirFID, "", 0); err == nil {
-			for _, it := range items {
-				if it.IsDir || it.Name == "" {
-					continue
-				}
-				st.names[it.Name] = struct{}{}
-				if quark.IsVideoFilename(it.Name) {
-					se, ep, isSpecial := extractSeasonAndEpisode(it.RelPath, it.Name)
-					if !isSpecial && ep > 0 {
-						st.addEpisode(se, ep)
-					}
-				}
+	for _, it := range items {
+		if it.IsDir || it.Name == "" {
+			continue
+		}
+		st.names[it.Name] = struct{}{}
+		if quark.IsVideoFilename(it.Name) {
+			se, ep, isSpecial := extractSeasonAndEpisode(it.RelPath, it.Name)
+			if !isSpecial && ep > 0 {
+				st.addEpisode(se, ep)
 			}
 		}
 	}
@@ -693,6 +701,10 @@ func (s *Scheduler) allowProactiveAutoFind(subID int64) bool {
 }
 
 func (s *Scheduler) tryProactiveAutoFind(ctx context.Context, sub *database.TVSubscription) *RunResult {
+	return s.tryProactiveAutoFindWithItems(ctx, sub, nil)
+}
+
+func (s *Scheduler) tryProactiveAutoFindWithItems(ctx context.Context, sub *database.TVSubscription, preloaded []trackedFileItem) *RunResult {
 	if sub == nil || !s.autoFindEnabled(ctx) || s.searcher == nil {
 		return nil
 	}
@@ -704,7 +716,7 @@ func (s *Scheduler) tryProactiveAutoFind(ctx context.Context, sub *database.TVSu
 	if !s.allowProactiveAutoFind(sub.ID) {
 		return nil
 	}
-	existing := s.loadExistingEpisodeState(ctx, sub)
+	existing := s.loadExistingEpisodeStateWithItems(ctx, sub, preloaded)
 	if existing.parsedCount() == 0 {
 		return nil
 	}

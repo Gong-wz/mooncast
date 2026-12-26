@@ -21,6 +21,7 @@ import (
 	"mooncast/internal/database"
 	"mooncast/internal/logger"
 	"mooncast/internal/netutil"
+	"mooncast/internal/quark"
 	psconfig "mooncast/internal/pansou_core/config"
 	"mooncast/internal/pansou_core/model"
 	psplugin "mooncast/internal/pansou_core/plugin"
@@ -59,6 +60,7 @@ type SearchStats struct {
 	VerifiedCount   int    `json:"verified_count"`
 	FilteredInvalid int    `json:"filtered_invalid"`
 	FilteredNoise   int    `json:"filtered_noise,omitempty"`
+	RateLimited     bool   `json:"rate_limited,omitempty"`
 }
 
 type SearchOutput struct {
@@ -117,6 +119,12 @@ func NewFacade(db *database.DB, dataDir string, log *slog.Logger) *Facade {
 		searchCalls: make(map[string]*searchInflight, 16),
 		searchSem:   make(chan struct{}, maxGlobalInflightSearch),
 		pools:       make(map[string]*cachedSearchPool, 16),
+	}
+}
+
+func (f *Facade) SetCircuitBreaker(cb *quark.CircuitBreaker) {
+	if f != nil && f.checker != nil {
+		f.checker.SetCircuitBreaker(cb)
 	}
 }
 
@@ -532,7 +540,7 @@ func (f *Facade) SearchQuarkPaged(ctx context.Context, keyword string, forceRefr
 
 	if verifyLinks && f.checker != nil {
 		t0 := time.Now()
-		batch, nextCursor, verifiedCount, filteredInvalid := f.checker.VerifyBatch(ctx, pool.items, cursor, limit, 8, 5*time.Second)
+		batch, nextCursor, verifiedCount, filteredInvalid := f.checker.VerifyBatch(ctx, pool.items, cursor, limit, 4, 5*time.Second)
 		if f.log != nil {
 			actor, ip := logger.RequestActorFromContext(ctx)
 			if actor == "" {
@@ -553,11 +561,13 @@ func (f *Facade) SearchQuarkPaged(ctx context.Context, keyword string, forceRefr
 				"verified_ok", verifiedCount,
 				"filtered_invalid", filteredInvalid,
 				"filtered_noise", pool.filteredNoise,
+				"rate_limited", f.checker.IsRateLimited(),
 				"elapsed_ms", time.Since(t0).Milliseconds(),
 			)
 		}
 		st.VerifiedCount = verifiedCount
 		st.FilteredInvalid = filteredInvalid
+		st.RateLimited = f.checker.IsRateLimited()
 		return &SearchOutput{
 			Items:      batch,
 			Stats:      st,

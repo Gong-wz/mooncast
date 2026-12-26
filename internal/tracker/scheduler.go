@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"math/rand"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -346,10 +347,54 @@ type Scheduler struct {
 	searcher       SourceSearcher
 	autoFindMu     sync.Mutex
 	autoFindRecent map[int64]time.Time
+
+	runMu       sync.Mutex
+	runningSubs map[int64]struct{}
 }
 
 func NewScheduler(db *database.DB, q *quark.Client, sc *scraper.Service, log *slog.Logger) *Scheduler {
-	return &Scheduler{db: db, quark: q, scraper: sc, log: log}
+	return &Scheduler{
+		db:          db,
+		quark:       q,
+		scraper:     sc,
+		log:         log,
+		runningSubs: make(map[int64]struct{}),
+	}
+}
+
+func (s *Scheduler) tryAcquireSub(subID int64) bool {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	if s.runningSubs == nil {
+		s.runningSubs = make(map[int64]struct{})
+	}
+	if _, busy := s.runningSubs[subID]; busy {
+		return false
+	}
+	s.runningSubs[subID] = struct{}{}
+	return true
+}
+
+func (s *Scheduler) releaseSub(subID int64) {
+	s.runMu.Lock()
+	delete(s.runningSubs, subID)
+	s.runMu.Unlock()
+}
+
+func sleepJitter(ctx context.Context, minDelay, maxDelay time.Duration) bool {
+	if maxDelay <= minDelay {
+		maxDelay = minDelay
+	}
+	d := minDelay
+	if maxDelay > minDelay {
+		d += time.Duration(rand.Int63n(int64(maxDelay - minDelay)))
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
 }
 
 // SetSourceSearcher 注入外部资源搜索器（PanSou），用于追更源失效或落后时自动找新源。
@@ -436,12 +481,20 @@ func (s *Scheduler) RunAllEnabledForUser(ctx context.Context, userID int64) (int
 		return 0, 0
 	}
 	checked, totalAdded := 0, 0
-	for _, sub := range subs {
+	for i, sub := range subs {
 		if !sub.Enabled {
 			continue
 		}
+		if i > 0 && !sleepJitter(ctx, 1500*time.Millisecond, 3000*time.Millisecond) {
+			break
+		}
+		if !s.tryAcquireSub(sub.ID) {
+			continue
+		}
 		checked++
-		if res, rerr := s.runOne(ctx, sub.ID, true, true); rerr == nil && res != nil {
+		res, rerr := s.runOne(ctx, sub.ID, true, true)
+		s.releaseSub(sub.ID)
+		if rerr == nil && res != nil {
 			totalAdded += res.AddedCount
 		} else if quark.IsRateLimitOrBanError(rerr) {
 			break
@@ -464,6 +517,7 @@ func (s *Scheduler) runAllEnabled(ctx context.Context, allowProactiveAutoFind bo
 	if err != nil {
 		return
 	}
+	ran := 0
 	for _, sub := range subs {
 		if !sub.Enabled {
 			continue
@@ -478,7 +532,16 @@ func (s *Scheduler) runAllEnabled(ctx context.Context, allowProactiveAutoFind bo
 				}
 			}
 		}
-		if _, rerr := s.runOne(ctx, sub.ID, true, allowProactiveAutoFind); rerr != nil && quark.IsRateLimitOrBanError(rerr) {
+		if ran > 0 && !sleepJitter(ctx, 1500*time.Millisecond, 3000*time.Millisecond) {
+			break
+		}
+		if !s.tryAcquireSub(sub.ID) {
+			continue
+		}
+		ran++
+		_, rerr := s.runOne(ctx, sub.ID, true, allowProactiveAutoFind)
+		s.releaseSub(sub.ID)
+		if rerr != nil && quark.IsRateLimitOrBanError(rerr) {
 			break
 		}
 	}
@@ -491,6 +554,10 @@ type RunResult struct {
 }
 
 func (s *Scheduler) RunOne(ctx context.Context, subID int64) (*RunResult, error) {
+	if !s.tryAcquireSub(subID) {
+		return nil, fmt.Errorf("该追更任务正在巡检中，请稍候")
+	}
+	defer s.releaseSub(subID)
 	return s.runOne(ctx, subID, true, true)
 }
 
@@ -748,7 +815,7 @@ func (s *Scheduler) runOne(ctx context.Context, subID int64, allowAutoFind, allo
 	_, _ = s.db.UpsertSubscription(ctx, sub)
 
 	if allowAutoFind && allowProactiveAutoFind && len(addedFiles) == 0 {
-		if res := s.tryProactiveAutoFind(ctx, sub); res != nil {
+		if res := s.tryProactiveAutoFindWithItems(ctx, sub, existingItems); res != nil {
 			return res, nil
 		}
 	}

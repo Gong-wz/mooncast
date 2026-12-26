@@ -70,7 +70,7 @@ func (d *DB) HasFIDAccess(ctx context.Context, fid string, userID int64, visitor
 	rows, err := d.sql.QueryContext(ctx,
 		`SELECT primary_fid, files_json, share_fid_map
 		 FROM preview_sessions
-		 WHERE status = 'active'
+		 WHERE status IN ('active', 'cached')
 		   AND ((? > 0 AND user_id = ?) OR (? != '' AND visitor_id = ?))`,
 		userID, userID, visitorID, visitorID,
 	)

@@ -48,7 +48,7 @@ func (h *Handler) auditTracker() *playAuditTracker {
 
 func isNativePlaybackClient(clientType string) bool {
 	switch strings.ToLower(strings.TrimSpace(clientType)) {
-	case "apk", "android", "tv", "desktop":
+	case "apk", "android", "android_mobile", "android_tv", "tv", "desktop":
 		return true
 	default:
 		return false

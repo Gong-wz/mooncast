@@ -49,9 +49,12 @@ impl std::fmt::Debug for ProxyTarget {
     }
 }
 
+const REFRESH_MIN_COOLDOWN: Duration = Duration::from_secs(15);
+
 struct StreamEntry {
     target: std::sync::RwLock<ProxyTarget>,
     refresh_lock: tokio::sync::Mutex<()>,
+    last_refreshed_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 pub struct LocalMultiThreadProxy {
@@ -138,6 +141,7 @@ impl LocalMultiThreadProxy {
             Arc::new(StreamEntry {
                 target: std::sync::RwLock::new(target),
                 refresh_lock: tokio::sync::Mutex::new(()),
+                last_refreshed_at: std::sync::Mutex::new(None),
             }),
         );
         (id, url)
@@ -148,12 +152,16 @@ impl LocalMultiThreadProxy {
             if let Ok(mut guard) = entry.target.write() {
                 *guard = target;
             }
+            if let Ok(mut ts) = entry.last_refreshed_at.lock() {
+                *ts = None;
+            }
         } else {
             self.sessions.insert(
                 stream_id.to_string(),
                 Arc::new(StreamEntry {
                     target: std::sync::RwLock::new(target),
                     refresh_lock: tokio::sync::Mutex::new(()),
+                    last_refreshed_at: std::sync::Mutex::new(None),
                 }),
             );
         }
@@ -435,16 +443,28 @@ async fn fetch_slice_with_retry(
                 if (code == 401 || code == 403) && target.refresh_cb.is_some() {
                     if let Some(cb) = target.refresh_cb.as_ref() {
                         let _guard = entry.refresh_lock.lock().await;
-                        let current_url = entry
-                            .target
-                            .read()
-                            .map(|g| g.target_url.clone())
-                            .unwrap_or_default();
-                        if current_url == target.target_url {
-                            if let Ok((new_url, new_headers)) = cb().await {
-                                if let Ok(mut guard) = entry.target.write() {
-                                    guard.target_url = new_url;
-                                    guard.headers = new_headers;
+                        let cooling_down = entry
+                            .last_refreshed_at
+                            .lock()
+                            .ok()
+                            .and_then(|g| *g)
+                            .map(|t| t.elapsed() < REFRESH_MIN_COOLDOWN)
+                            .unwrap_or(false);
+                        if !cooling_down {
+                            let current_url = entry
+                                .target
+                                .read()
+                                .map(|g| g.target_url.clone())
+                                .unwrap_or_default();
+                            if current_url == target.target_url {
+                                if let Ok(mut ts) = entry.last_refreshed_at.lock() {
+                                    *ts = Some(std::time::Instant::now());
+                                }
+                                if let Ok((new_url, new_headers)) = cb().await {
+                                    if let Ok(mut guard) = entry.target.write() {
+                                        guard.target_url = new_url;
+                                        guard.headers = new_headers;
+                                    }
                                 }
                             }
                         }

@@ -56,7 +56,7 @@ fn ensure_local_shell(window: &WebviewWindow) -> Result<(), String> {
     let host = url.host_str().unwrap_or_default();
     let is_tauri_shell = scheme.eq_ignore_ascii_case("tauri")
         || host.eq_ignore_ascii_case("tauri.localhost")
-        || host.eq_ignore_ascii_case("localhost");
+        || (cfg!(debug_assertions) && host.eq_ignore_ascii_case("localhost"));
     if !is_tauri_shell {
         return Err("仅允许本地壳页面调用此接口".to_string());
     }

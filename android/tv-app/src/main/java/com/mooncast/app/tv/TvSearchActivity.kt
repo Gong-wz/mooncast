@@ -986,8 +986,9 @@ class TvSearchActivity : AppCompatActivity() {
                     throw e
                 } catch (e: Exception) {
                     lastError = e
-                    val retryable = e !is ApiException ||
-                        e.statusCode == 408 || e.statusCode == 429 || e.statusCode >= 500
+                    val isRateLimitOrCircuit = e is ApiException &&
+                        (e.statusCode == 429 || e.errCode == "rate_limited" || e.errCode == "driver_error")
+                    val retryable = !isRateLimitOrCircuit && (e !is ApiException || e.statusCode == 408 || e.statusCode == 503 || e.statusCode == 504)
                     if (!retryable) break
                 }
                 if (attempt < 3) delay(700L)

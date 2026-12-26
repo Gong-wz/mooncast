@@ -14,7 +14,11 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+	"golang.org/x/time/rate"
+
 	"mooncast/internal/httpx"
+	"mooncast/internal/quark"
 )
 
 type CheckState string
@@ -25,10 +29,11 @@ const (
 	checkStateLocked    CheckState = "locked"
 	checkStateUncertain CheckState = "uncertain"
 
-	checkOKTTL     = 15 * time.Minute
-	checkBadTTL    = 60 * time.Minute
-	checkLockedTTL = 30 * time.Minute
-	checkMaxCache  = 5000
+	checkOKTTL        = 30 * time.Minute
+	checkBadTTL       = 60 * time.Minute
+	checkLockedTTL    = 30 * time.Minute
+	checkMaxCache     = 5000
+	rateLimitCooldown = 3 * time.Minute
 
 	quarkCheckUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36"
 )
@@ -41,60 +46,83 @@ type cachedCheckResult struct {
 	expiresAt time.Time
 }
 
-// QuarkLinkChecker 并发检测夸克分享链接有效性并带内存 TTL 缓存（直连无代理）。
+// QuarkLinkChecker 并发检测夸克分享链接有效性并带内存 TTL 缓存、全局限流、singleflight 与熔断联动（直连无代理）。
 type QuarkLinkChecker struct {
-	http *http.Client
-	log  *slog.Logger
+	http    *http.Client
+	log     *slog.Logger
+	limiter *rate.Limiter
+	cb      *quark.CircuitBreaker
+	sf      singleflight.Group
 
 	mu             sync.RWMutex
 	cache          map[string]cachedCheckResult
 	rateLimitUntil time.Time
-	rateLimitHits  int
 }
 
 func NewQuarkLinkChecker(log *slog.Logger) *QuarkLinkChecker {
 	return &QuarkLinkChecker{
-		http:  httpx.NewClient(httpx.ClientOptions{Timeout: 4 * time.Second}),
-		log:   log,
-		cache: make(map[string]cachedCheckResult, 512),
+		http:    httpx.NewClient(httpx.ClientOptions{Timeout: 4 * time.Second}),
+		log:     log,
+		limiter: rate.NewLimiter(rate.Limit(5), 8),
+		cache:   make(map[string]cachedCheckResult, 512),
 	}
+}
+
+// SetCircuitBreaker 绑定全局夸克熔断器，主账号熔断期间暂停实时验活。
+func (c *QuarkLinkChecker) SetCircuitBreaker(cb *quark.CircuitBreaker) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.cb = cb
+	c.mu.Unlock()
 }
 
 func cacheKey(pwdID, password string) string {
 	return strings.TrimSpace(pwdID) + "|" + strings.TrimSpace(password)
 }
 
+func (c *QuarkLinkChecker) IsRateLimited() bool {
+	if c == nil {
+		return false
+	}
+	return c.isRateLimited(time.Now())
+}
+
 func (c *QuarkLinkChecker) isRateLimited(now time.Time) bool {
 	c.mu.RLock()
 	until := c.rateLimitUntil
+	cb := c.cb
 	c.mu.RUnlock()
-	return now.Before(until)
+	if now.Before(until) {
+		return true
+	}
+	if cb != nil && cb.Allow() != nil {
+		return true
+	}
+	return false
 }
 
 func (c *QuarkLinkChecker) recordRateLimitHit(d time.Duration) {
-	c.mu.Lock()
-	c.rateLimitHits++
-	if c.rateLimitHits >= 2 {
-		until := time.Now().Add(d)
-		if until.After(c.rateLimitUntil) {
-			c.rateLimitUntil = until
-		}
-		c.rateLimitHits = 0
+	if d <= 0 {
+		d = rateLimitCooldown
 	}
-	c.mu.Unlock()
-}
-
-func (c *QuarkLinkChecker) resetRateLimitHits() {
+	until := time.Now().Add(d)
 	c.mu.Lock()
-	c.rateLimitHits = 0
+	if until.After(c.rateLimitUntil) {
+		c.rateLimitUntil = until
+	}
 	c.mu.Unlock()
 }
 
 func isRateLimitResponse(statusCode int, msg string) bool {
-	if statusCode == http.StatusTooManyRequests {
+	if statusCode == http.StatusTooManyRequests || statusCode == 421 {
 		return true
 	}
-	return containsAnyFold(msg, "频繁", "too many requests", "限流", "rate limit")
+	if quark.IsRateLimitOrBanResponse(statusCode, []byte(msg)) {
+		return true
+	}
+	return containsAnyFold(msg, "频繁", "too many requests", "限流", "rate limit", "15009", "acc_forbid")
 }
 
 func (c *QuarkLinkChecker) getCached(pwdID, password string) (CheckState, string, int64, int, bool) {
@@ -176,7 +204,6 @@ func (c *QuarkLinkChecker) ClearCache() int {
 	defer c.mu.Unlock()
 	cleared := len(c.cache)
 	c.cache = make(map[string]cachedCheckResult, 512)
-	c.rateLimitHits = 0
 	c.rateLimitUntil = time.Time{}
 	return cleared
 }
@@ -227,7 +254,7 @@ func (c *QuarkLinkChecker) CheckOne(ctx context.Context, rawURL, password string
 	return st, reason
 }
 
-// CheckOneWithMeta 检测单条夸克分享链接状态并返回总分享体积（字节）与真实文件数上限。
+// CheckOneWithMeta 检测单条夸克分享链接状态并返回总分享体积（字节）与真实文件数上限（带 singleflight 与限流削峰）。
 func (c *QuarkLinkChecker) CheckOneWithMeta(ctx context.Context, rawURL, password string) (state CheckState, reason string, shareSize int64, itemCap int) {
 	pwdID := canonicalQuarkKey(rawURL)
 	if pwdID == "" || pwdID == rawURL {
@@ -238,6 +265,34 @@ func (c *QuarkLinkChecker) CheckOneWithMeta(ctx context.Context, rawURL, passwor
 	}
 	if c.isRateLimited(time.Now()) {
 		return checkStateUncertain, "触发限流冷却，暂缓验活", 0, 0
+	}
+
+	type checkRes struct {
+		state     CheckState
+		reason    string
+		shareSize int64
+		itemCap   int
+	}
+	sfKey := cacheKey(pwdID, password)
+	v, _, _ := c.sf.Do(sfKey, func() (any, error) {
+		st, rsn, sz, capItems := c.checkOneWithMetaUncached(ctx, pwdID, password)
+		return checkRes{state: st, reason: rsn, shareSize: sz, itemCap: capItems}, nil
+	})
+	res := v.(checkRes)
+	return res.state, res.reason, res.shareSize, res.itemCap
+}
+
+func (c *QuarkLinkChecker) checkOneWithMetaUncached(ctx context.Context, pwdID, password string) (state CheckState, reason string, shareSize int64, itemCap int) {
+	if state, reason, shareSize, itemCap, hit := c.getCached(pwdID, password); hit {
+		return state, reason, shareSize, itemCap
+	}
+	if c.isRateLimited(time.Now()) {
+		return checkStateUncertain, "触发限流冷却，暂缓验活", 0, 0
+	}
+	if c.limiter != nil {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return checkStateUncertain, "请求取消或超时", 0, 0
+		}
 	}
 
 	reqBody, _ := json.Marshal(map[string]any{
@@ -273,7 +328,6 @@ func (c *QuarkLinkChecker) CheckOneWithMeta(ctx context.Context, rawURL, passwor
 	_ = json.Unmarshal(body, &tokenResp)
 
 	if isBadQuarkCode(tokenResp.Code, resp.StatusCode) || isBadQuarkCode(tokenResp.Code, tokenResp.Status) {
-		c.resetRateLimitHits()
 		reason := strings.TrimSpace(tokenResp.Message)
 		if reason == "" {
 			reason = "链接已失效或被取消"
@@ -282,11 +336,10 @@ func (c *QuarkLinkChecker) CheckOneWithMeta(ctx context.Context, rawURL, passwor
 		return checkStateBad, reason, 0, 0
 	}
 
-	if isRateLimitResponse(resp.StatusCode, tokenResp.Message) || (tokenResp.Message == "" && isRateLimitResponse(resp.StatusCode, string(body))) {
-		c.recordRateLimitHit(15 * time.Second)
+	if isRateLimitResponse(resp.StatusCode, tokenResp.Message) || isRateLimitResponse(resp.StatusCode, string(body)) {
+		c.recordRateLimitHit(rateLimitCooldown)
 		return checkStateUncertain, "触发限流冷却，暂缓验活", 0, 0
 	}
-	c.resetRateLimitHits()
 
 	if resp.StatusCode == http.StatusForbidden {
 		reason := strings.TrimSpace(tokenResp.Message)
@@ -374,7 +427,6 @@ func (c *QuarkLinkChecker) CheckOneWithMeta(ctx context.Context, rawURL, passwor
 	}
 	unmarshalErr := json.Unmarshal(dBody, &detailResp)
 	if isBadQuarkCode(detailResp.Code, dResp.StatusCode) || isBadQuarkCode(detailResp.Code, detailResp.Status) {
-		c.resetRateLimitHits()
 		reason := strings.TrimSpace(detailResp.Message)
 		if reason == "" {
 			reason = "链接已失效"
@@ -382,11 +434,10 @@ func (c *QuarkLinkChecker) CheckOneWithMeta(ctx context.Context, rawURL, passwor
 		c.setCached(pwdID, password, checkStateBad, reason)
 		return checkStateBad, reason, 0, 0
 	}
-	if isRateLimitResponse(dResp.StatusCode, detailResp.Message) || (detailResp.Message == "" && isRateLimitResponse(dResp.StatusCode, string(dBody))) {
-		c.recordRateLimitHit(15 * time.Second)
+	if isRateLimitResponse(dResp.StatusCode, detailResp.Message) || isRateLimitResponse(dResp.StatusCode, string(dBody)) {
+		c.recordRateLimitHit(rateLimitCooldown)
 		return checkStateUncertain, "触发限流冷却，暂缓验活", 0, 0
 	}
-	c.resetRateLimitHits()
 	if dResp.StatusCode == http.StatusForbidden {
 		reason := strings.TrimSpace(detailResp.Message)
 		if reason == "" {
@@ -537,10 +588,10 @@ func (c *QuarkLinkChecker) VerifyBatch(ctx context.Context, pool []SearchItem, s
 		targetCount = 20
 	}
 	if workers <= 0 {
-		workers = 8
+		workers = 4
 	}
-	if workers > 8 {
-		workers = 8
+	if workers > 4 {
+		workers = 4
 	}
 	if budget <= 0 {
 		budget = 5 * time.Second

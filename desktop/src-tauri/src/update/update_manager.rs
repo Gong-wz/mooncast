@@ -301,7 +301,14 @@ impl AppUpdateManager {
                         &source_label,
                     ));
 
-                    if !info.sha256.trim().is_empty() && !verify_sha256_file(part, &info.sha256)? {
+                    let expected_sha = info.sha256.trim();
+                    if expected_sha.is_empty() {
+                        let _ = std::fs::remove_file(part);
+                        last_err = format!("{source_label} 更新清单缺少安装包 SHA-256 校验值，已拒绝安装");
+                        self.diag.warn("ota", &last_err);
+                        return Err(last_err);
+                    }
+                    if !verify_sha256_file(part, expected_sha)? {
                         let _ = std::fs::remove_file(part);
                         last_err = format!("{source_label} 安装包 SHA-256 完整性校验失败");
                         self.diag.warn("ota", &last_err);
@@ -774,6 +781,51 @@ mod tests {
             "missing verifying phase, got {recorded:?}"
         );
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_installer_when_sha256_is_empty() {
+        let body: &[u8] = b"payload";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_vec = body.to_vec();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_vec.len()
+                );
+                let mut out = header.into_bytes();
+                out.extend_from_slice(&body_vec);
+                let _ = sock.write_all(&out).await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let prefs = Arc::new(PrefsStore::load(dir.path()));
+        let diag = Arc::new(DiagnosticLog::new());
+        let mgr = AppUpdateManager::new(prefs, diag);
+        let info = DesktopReleaseNode {
+            version_code: 99998,
+            version_name: "test".to_string(),
+            force: false,
+            changelog: String::new(),
+            download_url: format!("http://{addr}/ok"),
+            fallback_urls: Vec::new(),
+            sha256: String::new(),
+            size_bytes: body.len() as u64,
+        };
+        let dest = dir.path().join("dest.bin");
+        let part = dir.path().join("dest.bin.part");
+        let res = mgr
+            .download_to_temp_with_progress(&info, &dest, &part, 1, &mut |_| {})
+            .await;
+        assert!(res.is_err(), "expected empty sha256 to be rejected");
+        assert!(!dest.exists());
+        assert!(!part.exists());
         srv.abort();
     }
 }

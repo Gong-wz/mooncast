@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,11 +19,77 @@ import (
 
 type realIPCtxKey struct{}
 
-// isTrustedProxyIP 判断底层 TCP 对端是否为本机或内网代理（如 SakuraFrp frpc / Docker 网桥 / 本地 Nginx）。
-// 仅当连接来自可信代理时，才解析 X-Forwarded-For / X-Real-IP，彻底阻断公网直连伪造头。
+type trustedProxyConfig struct {
+	configured bool
+	trustNone  bool
+	ips        []net.IP
+	nets       []*net.IPNet
+}
+
+var (
+	trustedProxyMu  sync.RWMutex
+	trustedProxyCfg = parseTrustedProxies(os.Getenv("TRUSTED_PROXIES"))
+)
+
+func parseTrustedProxies(raw string) trustedProxyConfig {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return trustedProxyConfig{configured: false}
+	}
+	if strings.EqualFold(s, "none") || strings.EqualFold(s, "off") || s == "-" {
+		return trustedProxyConfig{configured: true, trustNone: true}
+	}
+	cfg := trustedProxyConfig{configured: true}
+	for _, part := range strings.Split(s, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if strings.Contains(p, "/") {
+			if _, ipNet, err := net.ParseCIDR(p); err == nil && ipNet != nil {
+				cfg.nets = append(cfg.nets, ipNet)
+			}
+			continue
+		}
+		if ip := net.ParseIP(p); ip != nil {
+			cfg.ips = append(cfg.ips, ip)
+		}
+	}
+	return cfg
+}
+
+// reloadTrustedProxiesFromEnv 供测试或运行时动态重载 TRUSTED_PROXIES。
+func reloadTrustedProxiesFromEnv() {
+	trustedProxyMu.Lock()
+	trustedProxyCfg = parseTrustedProxies(os.Getenv("TRUSTED_PROXIES"))
+	trustedProxyMu.Unlock()
+}
+
+// isTrustedProxyIP 判断底层 TCP 对端是否为可信反代：
+// 1. 当配置了环境变量 TRUSTED_PROXIES（逗号分隔 IP/CIDR，或 "none" 表示公网直连零信任）时，严格按白名单判定；
+// 2. 未配置时向后兼容默认信任本机回环与内网反代（如 SakuraFrp frpc / Docker 网桥 / 本地 Nginx）。
 func isTrustedProxyIP(ipStr string) bool {
 	ip := net.ParseIP(strings.TrimSpace(ipStr))
 	if ip == nil {
+		return false
+	}
+	trustedProxyMu.RLock()
+	cfg := trustedProxyCfg
+	trustedProxyMu.RUnlock()
+	if cfg.configured {
+		if cfg.trustNone {
+			return false
+		}
+		for _, allowed := range cfg.ips {
+			if allowed.Equal(ip) {
+				return true
+			}
+		}
+		for _, ipNet := range cfg.nets {
+			if ipNet.Contains(ip) {
+				return true
+			}
+		}
 		return false
 	}
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()

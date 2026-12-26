@@ -172,6 +172,7 @@ export interface SearchStats {
   verified_count?: number;
   filtered_invalid?: number;
   filtered_noise?: number;
+  rate_limited?: boolean;
 }
 
 export interface SearchOutput {

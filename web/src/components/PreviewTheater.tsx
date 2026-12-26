@@ -37,7 +37,7 @@ import {
   Upload,
   ArrowLeft,
 } from 'lucide-react';
-import { api, formatBytes } from '../api';
+import { api, ApiError, formatBytes } from '../api';
 import { useViewport } from '../hooks/useViewport';
 import { copyToClipboard } from '../utils/clipboard';
 import type {
@@ -1437,7 +1437,11 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
             file_name: fileName,
           });
         } catch (switchErr) {
-          if (!effectiveShareUrl) throw switchErr;
+          const isFallbackable =
+            switchErr instanceof ApiError
+              ? switchErr.status === 404 || switchErr.errCode === 'not_found'
+              : false;
+          if (!effectiveShareUrl || !isFallbackable) throw switchErr;
           res = await api.preparePreview({
             share_url: effectiveShareUrl,
             share_pwd: effectiveSharePwd,

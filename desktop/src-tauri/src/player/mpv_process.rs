@@ -252,6 +252,7 @@ impl MpvProcessManager {
             args.push(format!("--script={}", osc_path.to_string_lossy()));
         }
 
+        args.push("--".to_string());
         args.push(opts.stream_url.clone());
         args
     }
@@ -519,6 +520,8 @@ mod tests {
         assert!(win_args.contains(&"--script=/tmp/mooncast_osc.lua".to_string()));
         assert!(win_args.contains(&"--start=42.5".to_string()));
         assert!(!win_args.iter().any(|a| a.contains("intro") || a.contains("outro")));
+        let end_opts_idx = win_args.iter().position(|a| a == "--").expect("missing -- separator");
+        assert_eq!(win_args.get(end_opts_idx + 1).map(String::as_str), Some("http://127.0.0.1:9000/stream/1"));
 
         let mac_args = MpvProcessManager::build_launch_args(&MpvLaunchOptions {
             ipc_path: "/tmp/mooncast-test.sock".to_string(),

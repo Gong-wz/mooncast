@@ -70,19 +70,25 @@ type cookieQRSession struct {
 	Created int64  `json:"ts"`
 }
 
+var sharedCookieQRHTTPClient = &http.Client{
+	Timeout: 30 * time.Second,
+	Transport: &http.Transport{
+		MaxIdleConns:        20,
+		MaxIdleConnsPerHost: 10,
+		IdleConnTimeout:     60 * time.Second,
+		ForceAttemptHTTP2:   true,
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 func newCookieQRHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			MaxIdleConns:        20,
-			MaxIdleConnsPerHost: 10,
-			ForceAttemptHTTP2:   true,
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	return sharedCookieQRHTTPClient
 }
 
 func (c *Client) StartCookieQRLogin(ctx context.Context) (*CookieQRStartResult, error) {
+	if err := c.waitLimit(ctx); err != nil {
+		return nil, err
+	}
 	httpClient := newCookieQRHTTPClient()
 	col := newCookieCollector()
 

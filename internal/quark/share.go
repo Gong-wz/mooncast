@@ -205,84 +205,120 @@ func (c *Client) InspectShareFiles(ctx context.Context, shareURL, passcode strin
 		return ent.title, ent.pwdID, ent.stoken, cp, nil
 	}
 
-	tok, err := c.GetShareToken(ctx, pwdID, passcode)
+const maxAutoExpandShareDirs = 50
+
+	type inspectResult struct {
+		title  string
+		pwdID  string
+		stoken string
+		items  []ShareFileItem
+	}
+
+	sfVal, err, _ := c.shareSF.Do(cKey, func() (any, error) {
+		c.shareCacheMu.RLock()
+		ent2, ok2 := c.shareCache[cKey]
+		c.shareCacheMu.RUnlock()
+		if ok2 && time.Now().Before(ent2.expiresAt) {
+			cp := make([]ShareFileItem, len(ent2.items))
+			copy(cp, ent2.items)
+			return inspectResult{title: ent2.title, pwdID: ent2.pwdID, stoken: ent2.stoken, items: cp}, nil
+		}
+
+		tok, err := c.GetShareToken(ctx, pwdID, passcode)
+		if err != nil {
+			return nil, err
+		}
+		top, err := c.listShareDir(ctx, pwdID, tok.Stoken, pdirFID)
+		if err != nil {
+			return nil, err
+		}
+
+		dirIndex := make(map[string]ShareFileItem)
+		var result []ShareFileItem
+		expandedDirs := 0
+		var walk func(list []ShareFileItem, prefix string, depth int) error
+		walk = func(list []ShareFileItem, prefix string, depth int) error {
+			for _, it := range list {
+				rel := it.FileName
+				if prefix != "" {
+					rel = prefix + "/" + it.FileName
+				}
+				it.RelPath = rel
+				if !it.IsDir {
+					result = append(result, it)
+					continue
+				}
+				dirIndex[rel] = it
+				if depth >= 2 || expandedDirs >= maxAutoExpandShareDirs {
+					result = append(result, it)
+					continue
+				}
+				expandedDirs++
+				sub, serr := c.listShareDir(ctx, pwdID, tok.Stoken, it.FID)
+				if serr != nil {
+					if IsRateLimitOrBanError(serr) {
+						return serr
+					}
+					result = append(result, it)
+					continue
+				}
+				if len(sub) == 0 {
+					result = append(result, it)
+					continue
+				}
+				if err := walk(sub, rel, depth+1); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if err := walk(top, "", 0); err != nil {
+			return nil, err
+		}
+
+		c.shareCacheMu.Lock()
+		if c.shareCache == nil {
+			c.shareCache = make(map[string]cachedShareInspect)
+		}
+		if c.shareDirsByPwd == nil {
+			c.shareDirsByPwd = make(map[string]map[string]ShareFileItem)
+		}
+		if len(c.shareCache) > 200 {
+			now := time.Now()
+			for k, v := range c.shareCache {
+				if now.After(v.expiresAt) {
+					delete(c.shareCache, k)
+				}
+			}
+		}
+		cpStore := make([]ShareFileItem, len(result))
+		copy(cpStore, result)
+		cpDirsCache := make(map[string]ShareFileItem, len(dirIndex))
+		cpDirsPwd := make(map[string]ShareFileItem, len(dirIndex))
+		for k, v := range dirIndex {
+			cpDirsCache[k] = v
+			cpDirsPwd[k] = v
+		}
+		c.shareCache[cKey] = cachedShareInspect{
+			title:     tok.Title,
+			pwdID:     pwdID,
+			stoken:    tok.Stoken,
+			items:     cpStore,
+			dirs:      cpDirsCache,
+			expiresAt: time.Now().Add(5 * time.Minute),
+		}
+		c.shareDirsByPwd[pwdID] = cpDirsPwd
+		c.shareCacheMu.Unlock()
+
+		return inspectResult{title: tok.Title, pwdID: pwdID, stoken: tok.Stoken, items: result}, nil
+	})
 	if err != nil {
 		return "", "", "", nil, err
 	}
-	top, err := c.listShareDir(ctx, pwdID, tok.Stoken, pdirFID)
-	if err != nil {
-		return "", "", "", nil, err
-	}
-
-	dirIndex := make(map[string]ShareFileItem)
-	var result []ShareFileItem
-	var walk func(list []ShareFileItem, prefix string, depth int) error
-	walk = func(list []ShareFileItem, prefix string, depth int) error {
-		for _, it := range list {
-			rel := it.FileName
-			if prefix != "" {
-				rel = prefix + "/" + it.FileName
-			}
-			it.RelPath = rel
-			if !it.IsDir {
-				result = append(result, it)
-				continue
-			}
-			dirIndex[rel] = it
-			if depth >= 2 {
-				result = append(result, it)
-				continue
-			}
-			sub, serr := c.listShareDir(ctx, pwdID, tok.Stoken, it.FID)
-			if serr != nil || len(sub) == 0 {
-				result = append(result, it)
-				continue
-			}
-			if err := walk(sub, rel, depth+1); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := walk(top, "", 0); err != nil {
-		return "", "", "", nil, err
-	}
-
-	c.shareCacheMu.Lock()
-	if c.shareCache == nil {
-		c.shareCache = make(map[string]cachedShareInspect)
-	}
-	if c.shareDirsByPwd == nil {
-		c.shareDirsByPwd = make(map[string]map[string]ShareFileItem)
-	}
-	if len(c.shareCache) > 200 {
-		now := time.Now()
-		for k, v := range c.shareCache {
-			if now.After(v.expiresAt) {
-				delete(c.shareCache, k)
-			}
-		}
-	}
-	cpStore := make([]ShareFileItem, len(result))
-	copy(cpStore, result)
-	cpDirsCache := make(map[string]ShareFileItem, len(dirIndex))
-	cpDirsPwd := make(map[string]ShareFileItem, len(dirIndex))
-	for k, v := range dirIndex {
-		cpDirsCache[k] = v
-		cpDirsPwd[k] = v
-	}
-	c.shareCache[cKey] = cachedShareInspect{
-		title:     tok.Title,
-		pwdID:     pwdID,
-		stoken:    tok.Stoken,
-		items:     cpStore,
-		dirs:      cpDirsCache,
-		expiresAt: time.Now().Add(5 * time.Minute),
-	}
-	c.shareDirsByPwd[pwdID] = cpDirsPwd
-	c.shareCacheMu.Unlock()
-
-	return tok.Title, pwdID, tok.Stoken, result, nil
+	res := sfVal.(inspectResult)
+	out := make([]ShareFileItem, len(res.items))
+	copy(out, res.items)
+	return res.title, res.pwdID, res.stoken, out, nil
 }
 
 func (c *Client) lookupShareDir(pwdID, fullRel string) (ShareFileItem, bool) {
@@ -645,7 +681,7 @@ func (c *Client) saveShareFilesBatch(ctx context.Context, pwdID, stoken, toPdirF
 }
 
 func (c *Client) waitSaveTask(ctx context.Context, taskID string) ([]string, error) {
-	for attempt := 0; attempt < 40; attempt++ {
+	for attempt := 0; attempt < 25; attempt++ {
 		q := url.Values{
 			"uc_param_str": {""},
 			"task_id":      {taskID},
@@ -668,16 +704,14 @@ func (c *Client) waitSaveTask(ctx context.Context, taskID string) ([]string, err
 		if data.Status == 3 {
 			return nil, domain.Errorf(domain.CodeDriverError, "夸克转存任务失败")
 		}
-		delay := 350 * time.Millisecond
+		delay := 1500 * time.Millisecond
 		switch attempt {
 		case 0:
-			delay = 120 * time.Millisecond
+			delay = 300 * time.Millisecond
 		case 1:
-			delay = 150 * time.Millisecond
+			delay = 600 * time.Millisecond
 		case 2:
-			delay = 200 * time.Millisecond
-		case 3:
-			delay = 250 * time.Millisecond
+			delay = 1000 * time.Millisecond
 		}
 		select {
 		case <-ctx.Done():

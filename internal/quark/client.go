@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	"golang.org/x/time/rate"
 
 	"mooncast/internal/database"
@@ -39,10 +40,17 @@ const (
 	pathRecycleList = "/file/recycle/list"
 	pathRecycleDel  = "/file/recycle/remove"
 
-	listPageSize          = 100
-	convergeDelayMS       = 500
-	downloadURLTTLSeconds = 300
+	listPageSize           = 100
+	convergeDelayMS        = 500
+	downloadURLTTLSeconds  = 300
+	downloadCacheTTL       = 3 * time.Minute
+	accountProfileCacheTTL = 10 * time.Minute
 )
+
+type cachedDownloadEntry struct {
+	entry     downloadEntry
+	expiresAt time.Time
+}
 
 type Client struct {
 	http    *http.Client
@@ -58,9 +66,19 @@ type Client struct {
 	cookieReason      string
 	dirCache          map[string]string
 
+	dlMu    sync.Mutex
+	dlCache map[string]cachedDownloadEntry
+	dlSF    singleflight.Group
+
+	profileMu        sync.Mutex
+	profileCache     *domain.AccountProfile
+	profileExpiresAt time.Time
+	profileSF        singleflight.Group
+
 	shareCacheMu   sync.RWMutex
 	shareCache     map[string]cachedShareInspect
 	shareDirsByPwd map[string]map[string]ShareFileItem
+	shareSF        singleflight.Group
 }
 
 type cachedShareInspect struct {
@@ -77,9 +95,10 @@ func NewClient(db *database.DB, log *slog.Logger) (*Client, error) {
 		http:           httpx.NewClient(httpx.ClientOptions{Timeout: 30 * time.Second}),
 		db:             db,
 		log:            log,
-		limiter:        rate.NewLimiter(rate.Limit(12), 24),
+		limiter:        rate.NewLimiter(rate.Limit(5), 10),
 		cb:             NewCircuitBreaker(log),
 		dirCache:       make(map[string]string),
+		dlCache:        make(map[string]cachedDownloadEntry),
 		shareCache:     make(map[string]cachedShareInspect),
 		shareDirsByPwd: make(map[string]map[string]ShareFileItem),
 	}
@@ -113,6 +132,13 @@ func (c *Client) SetCookie(ctx context.Context, cookie string) error {
 	}
 	c.dirCache = make(map[string]string)
 	c.mu.Unlock()
+	c.dlMu.Lock()
+	c.dlCache = make(map[string]cachedDownloadEntry)
+	c.dlMu.Unlock()
+	c.profileMu.Lock()
+	c.profileCache = nil
+	c.profileExpiresAt = time.Time{}
+	c.profileMu.Unlock()
 	if c.db != nil && ctx != nil {
 		return c.db.SetSetting(ctx, "quark_cookie", ck)
 	}
@@ -454,66 +480,90 @@ func (c *Client) GetAccountProfile(ctx context.Context) (*domain.AccountProfile,
 			return nil, err
 		}
 	}
-	if err := c.waitLimit(ctx); err != nil {
-		return nil, err
-	}
 	ck := c.CurrentCookie()
 	if ck == "" {
 		return nil, domain.Errorf(domain.CodeValidation, "未配置夸克 Cookie")
 	}
-	query := url.Values{"platform": {"pc"}, "fr": {"pc"}}
-	req, err := httpx.NewJSONRequest(ctx, http.MethodGet, profileAccountURL+"/account/info", query, nil)
-	if err != nil {
-		return nil, domain.Wrap(domain.CodeInternal, err)
-	}
-	httpx.SetHeaders(req, map[string]string{
-		"User-Agent": clientUA,
-		"Referer":    referer,
-		"Accept":     "application/json, text/plain, */*",
-		"Cookie":     ck,
-	})
-	resp, body, err := httpx.Execute(c.http, req, 16<<20)
-	if err != nil {
-		return nil, domain.Wrap(domain.CodeDriverError, err)
-	}
-	c.absorbSetCookie(ctx, resp.Header)
-	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, domain.Errorf(domain.CodeAuthExpired, "夸克 Cookie 已失效")
-	}
-	if IsRateLimitOrBanResponse(resp.StatusCode, body) {
-		err := domain.Errorf(domain.CodeDriverError, "夸克 HTTP %d: %s", resp.StatusCode, httpx.Truncate(body, 200))
-		if c.cb != nil {
-			c.cb.RecordTrip(err, "pc:/account/info")
-		}
-		return nil, err
-	}
-	var env struct {
-		Success bool `json:"success"`
-		Data    struct {
-			UID      json.RawMessage `json:"uid"`
-			Nickname string          `json:"nickname"`
-		} `json:"data"`
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(body, &env); err != nil || !env.Success {
-		return nil, domain.Errorf(domain.CodeDriverError, "获取夸克账号信息失败")
-	}
 
-	var member struct {
-		MemberType    string `json:"member_type"`
-		UsedCapacity  int64  `json:"use_capacity"`
-		TotalCapacity int64  `json:"total_capacity"`
+	now := time.Now()
+	c.profileMu.Lock()
+	if c.profileCache != nil && now.Before(c.profileExpiresAt) {
+		copied := *c.profileCache
+		c.profileMu.Unlock()
+		return &copied, nil
 	}
-	if _, err := c.apiRequestTo(ctx, profileMemberURL, http.MethodGet, "/member", nil, nil, &member); err != nil {
+	c.profileMu.Unlock()
+
+	v, err, _ := c.profileSF.Do("profile", func() (any, error) {
+		if err := c.waitLimit(ctx); err != nil {
+			return nil, err
+		}
+		query := url.Values{"platform": {"pc"}, "fr": {"pc"}}
+		req, err := httpx.NewJSONRequest(ctx, http.MethodGet, profileAccountURL+"/account/info", query, nil)
+		if err != nil {
+			return nil, domain.Wrap(domain.CodeInternal, err)
+		}
+		httpx.SetHeaders(req, map[string]string{
+			"User-Agent": clientUA,
+			"Referer":    referer,
+			"Accept":     "application/json, text/plain, */*",
+			"Cookie":     c.CurrentCookie(),
+		})
+		resp, body, err := httpx.Execute(c.http, req, 16<<20)
+		if err != nil {
+			return nil, domain.Wrap(domain.CodeDriverError, err)
+		}
+		c.absorbSetCookie(ctx, resp.Header)
+		if resp.StatusCode == http.StatusUnauthorized {
+			return nil, domain.Errorf(domain.CodeAuthExpired, "夸克 Cookie 已失效")
+		}
+		if IsRateLimitOrBanResponse(resp.StatusCode, body) {
+			err := domain.Errorf(domain.CodeDriverError, "夸克 HTTP %d: %s", resp.StatusCode, httpx.Truncate(body, 200))
+			if c.cb != nil {
+				c.cb.RecordTrip(err, "pc:/account/info")
+			}
+			return nil, err
+		}
+		var env struct {
+			Success bool `json:"success"`
+			Data    struct {
+				UID      json.RawMessage `json:"uid"`
+				Nickname string          `json:"nickname"`
+			} `json:"data"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(body, &env); err != nil || !env.Success {
+			return nil, domain.Errorf(domain.CodeDriverError, "获取夸克账号信息失败")
+		}
+
+		var member struct {
+			MemberType    string `json:"member_type"`
+			UsedCapacity  int64  `json:"use_capacity"`
+			TotalCapacity int64  `json:"total_capacity"`
+		}
+		if _, err := c.apiRequestTo(ctx, profileMemberURL, http.MethodGet, "/member", nil, nil, &member); err != nil {
+			return nil, err
+		}
+		prof := &domain.AccountProfile{
+			UserID:     strings.Trim(strings.TrimSpace(string(env.Data.UID)), "\""),
+			Nickname:   strings.TrimSpace(env.Data.Nickname),
+			Membership: quarkMembership(member.MemberType),
+			UsedBytes:  member.UsedCapacity,
+			TotalBytes: member.TotalCapacity,
+		}
+		c.profileMu.Lock()
+		cp := *prof
+		c.profileCache = &cp
+		c.profileExpiresAt = time.Now().Add(accountProfileCacheTTL)
+		c.profileMu.Unlock()
+		return prof, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return &domain.AccountProfile{
-		UserID:     strings.Trim(strings.TrimSpace(string(env.Data.UID)), "\""),
-		Nickname:   strings.TrimSpace(env.Data.Nickname),
-		Membership: quarkMembership(member.MemberType),
-		UsedBytes:  member.UsedCapacity,
-		TotalBytes: member.TotalCapacity,
-	}, nil
+	prof := v.(*domain.AccountProfile)
+	copied := *prof
+	return &copied, nil
 }
 
 func quarkMembership(memberType string) string {

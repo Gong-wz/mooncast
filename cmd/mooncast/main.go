@@ -112,6 +112,7 @@ func main() {
 	playSvc := quark.NewPlayService(qClient, tvSvc)
 
 	psFacade := pansou.NewFacade(db, dataDir, logOut)
+	psFacade.SetCircuitBreaker(qClient.CircuitBreaker())
 	if err := psFacade.Init(ctx); err != nil {
 		logOut.Warn("PanSou 初始化警告", "err", err)
 	}

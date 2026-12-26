@@ -57,7 +57,42 @@ type PlayResponse struct {
 	Transcodes      []TranscodeStream `json:"transcodes"`
 }
 
-// SignStreamToken 生成短期有效的流签名 Token（HMAC-SHA256，用于外网 302 播放与外部播放器直连）。
+// StreamTokenScope 描述流签名 Token 允许的播放模式与最高画质范围。
+type StreamTokenScope struct {
+	MaxRes        string
+	AllowOriginal bool
+}
+
+// ResolutionRank 返回清晰度等级（数值越高画质越高，4k/未知为 4）。
+func ResolutionRank(r string) int {
+	switch strings.ToLower(strings.TrimSpace(r)) {
+	case "low":
+		return 1
+	case "normal":
+		return 1
+	case "high":
+		return 2
+	case "super":
+		return 3
+	case "2k":
+		return 4
+	case "4k":
+		return 5
+	default:
+		return 5
+	}
+}
+
+func normalizeScopeMaxRes(maxRes string) string {
+	switch strings.ToLower(strings.TrimSpace(maxRes)) {
+	case "low", "normal", "high", "super", "2k", "4k":
+		return strings.ToLower(strings.TrimSpace(maxRes))
+	default:
+		return "4k"
+	}
+}
+
+// SignStreamToken 生成短期有效的无画质限制流签名 Token（HMAC-SHA256，用于已登录用户与分片签名）。
 func SignStreamToken(secret, fid string, ttl time.Duration) string {
 	exp := time.Now().Add(ttl).Unix()
 	msg := fmt.Sprintf("%s:%d", fid, exp)
@@ -67,20 +102,65 @@ func SignStreamToken(secret, fid string, ttl time.Duration) string {
 	return fmt.Sprintf("%d.%s", exp, sig)
 }
 
-func VerifyStreamToken(secret, fid, token string) bool {
-	parts := strings.SplitN(strings.TrimSpace(token), ".", 2)
-	if len(parts) != 2 {
-		return false
+// SignScopedStreamToken 生成绑定画质上限与原画权限的流签名 Token（用于游客限画质防越权改参）。
+func SignScopedStreamToken(secret, fid, maxRes string, allowOriginal bool, ttl time.Duration) string {
+	exp := time.Now().Add(ttl).Unix()
+	normRes := normalizeScopeMaxRes(maxRes)
+	origFlag := "0"
+	if allowOriginal {
+		origFlag = "1"
 	}
-	exp, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil || time.Now().Unix() > exp {
-		return false
-	}
-	msg := fmt.Sprintf("%s:%d", fid, exp)
+	scope := fmt.Sprintf("o%s_%s", origFlag, normRes)
+	msg := fmt.Sprintf("%s:%d:%s", fid, exp, scope)
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(msg))
-	expected := hex.EncodeToString(mac.Sum(nil))[:24]
-	return hmac.Equal([]byte(expected), []byte(parts[1]))
+	sig := hex.EncodeToString(mac.Sum(nil))[:24]
+	return fmt.Sprintf("%d.%s.%s", exp, scope, sig)
+}
+
+// ParseStreamToken 校验流签名 Token 并解析允许的画质/原画权限范围（兼容 2 段式与 3 段式 Token）。
+func ParseStreamToken(secret, fid, token string) (StreamTokenScope, bool) {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) == 2 {
+		exp, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil || time.Now().Unix() > exp {
+			return StreamTokenScope{}, false
+		}
+		msg := fmt.Sprintf("%s:%d", fid, exp)
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(msg))
+		expected := hex.EncodeToString(mac.Sum(nil))[:24]
+		if !hmac.Equal([]byte(expected), []byte(parts[1])) {
+			return StreamTokenScope{}, false
+		}
+		return StreamTokenScope{MaxRes: "4k", AllowOriginal: true}, true
+	}
+	if len(parts) == 3 {
+		exp, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil || time.Now().Unix() > exp {
+			return StreamTokenScope{}, false
+		}
+		scopeRaw := parts[1]
+		msg := fmt.Sprintf("%s:%d:%s", fid, exp, scopeRaw)
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(msg))
+		expected := hex.EncodeToString(mac.Sum(nil))[:24]
+		if !hmac.Equal([]byte(expected), []byte(parts[2])) {
+			return StreamTokenScope{}, false
+		}
+		if !strings.HasPrefix(scopeRaw, "o") || len(scopeRaw) < 4 || scopeRaw[2] != '_' {
+			return StreamTokenScope{}, false
+		}
+		allowOrig := scopeRaw[1] == '1'
+		maxRes := normalizeScopeMaxRes(scopeRaw[3:])
+		return StreamTokenScope{MaxRes: maxRes, AllowOriginal: allowOrig}, true
+	}
+	return StreamTokenScope{}, false
+}
+
+func VerifyStreamToken(secret, fid, token string) bool {
+	_, ok := ParseStreamToken(secret, fid, token)
+	return ok
 }
 
 func SignSegmentToken(secret, rawURL string, ttl time.Duration) string {
@@ -196,7 +276,7 @@ func (p *PlayService) ResolvePlayForNative(ctx context.Context, fid, clientType,
 
 func isNativeClientType(clientType string) bool {
 	switch strings.ToLower(strings.TrimSpace(clientType)) {
-	case "apk", "android", "tv", "desktop":
+	case "apk", "android", "android_mobile", "android_tv", "tv", "desktop":
 		return true
 	default:
 		return false
@@ -262,7 +342,39 @@ func (p *PlayService) resolvePlay(ctx context.Context, fid, clientType, ua, know
 	nativeClient := isNativeClientType(clientType)
 	needOrig := nativeClient || len(transcodes) == 0
 	if needOrig {
-		if p.tv != nil {
+		preferPCDirect := trustedDirect && nativeClient && p.client != nil && p.originalStreamMode(ctx) == OriginalStreamModePCDirect
+
+		// 已登录原生客户端 + pc_direct 模式：优先直接走 PC 高速直链，避免无意义的前置 TV 原画重复调用；
+		// 仅当 PC 取链失败时再自动兜底 TV 免 Cookie 原画直链。
+		if preferPCDirect {
+			if dlInfo, pcErr := p.client.ResolvePCDownload(ctx, fid); pcErr == nil && dlInfo != nil && strings.TrimSpace(dlInfo.URL) != "" {
+				if fileName == "" && dlInfo.FileName != "" {
+					fileName = dlInfo.FileName
+					ext = strings.TrimPrefix(strings.ToLower(filepath.Ext(fileName)), ".")
+				}
+				if fileSize == 0 && dlInfo.Size > 0 {
+					fileSize = dlInfo.Size
+				}
+				orig = &OriginalStream{
+					WebPlayable:    false,
+					DirectURL:      strings.TrimSpace(dlInfo.URL),
+					DirectNoCookie: false,
+					Stream302URL:   fmt.Sprintf("/api/v1/stream/302/%s?mode=original&token=%s", url.PathEscape(fid), url.QueryEscape(tok)),
+					DirectHeaders: map[string]string{
+						"User-Agent": clientUA,
+						"Referer":    referer + "/",
+						"Cookie":     p.client.CurrentCookie(),
+					},
+				}
+			} else if pcErr != nil {
+				if IsRateLimitOrBanError(pcErr) {
+					return nil, pcErr
+				}
+				dlErr = pcErr
+			}
+		}
+
+		if orig == nil && p.tv != nil {
 			var tvOrigInfo *domain.DownloadInfo
 			tvOrigInfo, tvOrigErr = p.tv.ResolveOriginalDownload(ctx, fid)
 			if tvOrigErr != nil && IsRateLimitOrBanError(tvOrigErr) {
@@ -283,32 +395,6 @@ func (p *PlayService) resolvePlay(ctx context.Context, fid, clientType, ua, know
 					DirectNoCookie: true,
 					Stream302URL:   fmt.Sprintf("/api/v1/stream/302/%s?mode=original&token=%s", url.PathEscape(fid), url.QueryEscape(tok)),
 				}
-			}
-		}
-
-		// 已登录原生客户端：默认 pc_direct 模式签发 PC 高速直链（带 Cookie）。
-		// 切换为 tv_nocookie 模式后不签发 DirectURL/Cookie，统一走 TV 免 Cookie 原画直链（stream_302_url）。
-		if trustedDirect && nativeClient && p.client != nil && p.originalStreamMode(ctx) == OriginalStreamModePCDirect {
-			if dlInfo, pcErr := p.client.ResolvePCDownload(ctx, fid); pcErr == nil && dlInfo != nil && strings.TrimSpace(dlInfo.URL) != "" {
-				if fileName == "" && dlInfo.FileName != "" {
-					fileName = dlInfo.FileName
-					ext = strings.TrimPrefix(strings.ToLower(filepath.Ext(fileName)), ".")
-				}
-				if fileSize == 0 && dlInfo.Size > 0 {
-					fileSize = dlInfo.Size
-				}
-				if orig == nil {
-					orig = &OriginalStream{WebPlayable: false}
-				}
-				orig.DirectURL = strings.TrimSpace(dlInfo.URL)
-				orig.DirectNoCookie = false
-				orig.DirectHeaders = map[string]string{
-					"User-Agent": clientUA,
-					"Referer":    referer + "/",
-					"Cookie":     p.client.CurrentCookie(),
-				}
-			} else if pcErr != nil {
-				dlErr = pcErr
 			}
 		}
 
@@ -397,6 +483,14 @@ func normalizeRedirectScheme(target string, wantHTTPS bool) string {
 
 func (p *PlayService) VerifyToken(ctx context.Context, fid, tok string) bool {
 	return VerifyStreamToken(p.streamSecret(ctx), fid, tok)
+}
+
+func (p *PlayService) ParseToken(ctx context.Context, fid, tok string) (StreamTokenScope, bool) {
+	return ParseStreamToken(p.streamSecret(ctx), fid, tok)
+}
+
+func (p *PlayService) CapPlayForGuest(ctx context.Context, resp *PlayResponse, maxRes string) {
+	CapPlayForMaxResWithSecret(p.streamSecret(ctx), resp, maxRes)
 }
 
 type StreamRouteInfo struct {
@@ -550,6 +644,9 @@ func (p *PlayService) ServeOriginalProxyWithRoute(w http.ResponseWriter, r *http
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		p.client.InvalidateDownloadCache(fid)
+	}
 	if resp.StatusCode >= 400 {
 		return StreamRouteInfo{}, domain.Errorf(domain.CodeDriverError, "夸克原画拉取失败 HTTP %d", resp.StatusCode)
 	}
@@ -800,7 +897,7 @@ func (p *PlayService) refreshSegmentURL(ctx context.Context, fid, wantRes string
 	}
 
 	p.m3u8Mu.Lock()
-	if failedAt, ok := p.m3u8FailCache[key]; ok && time.Since(failedAt) < m3u8RefreshDebounce {
+	if failedUntil, ok := p.m3u8FailCache[key]; ok && time.Now().Before(failedUntil) {
 		p.m3u8Mu.Unlock()
 		return "", ErrCircuitOpen
 	}
@@ -808,14 +905,16 @@ func (p *PlayService) refreshSegmentURL(ctx context.Context, fid, wantRes string
 
 	segments, err := p.fetchM3U8Segments(ctx, fid, wantRes, wantHTTPS)
 	if err != nil {
+		cooldown := 5 * time.Second
 		if IsRateLimitOrBanError(err) {
-			p.m3u8Mu.Lock()
-			if p.m3u8FailCache == nil {
-				p.m3u8FailCache = make(map[string]time.Time)
-			}
-			p.m3u8FailCache[key] = time.Now()
-			p.m3u8Mu.Unlock()
+			cooldown = 30 * time.Second
 		}
+		p.m3u8Mu.Lock()
+		if p.m3u8FailCache == nil {
+			p.m3u8FailCache = make(map[string]time.Time)
+		}
+		p.m3u8FailCache[key] = time.Now().Add(cooldown)
+		p.m3u8Mu.Unlock()
 		return "", err
 	}
 	p.m3u8Mu.Lock()
@@ -1058,36 +1157,40 @@ func (p *PlayService) ServeSubtitleFile(w http.ResponseWriter, r *http.Request, 
 
 // CapPlayForMaxRes restricts guest playback according to admin-configured max resolution ("4k"=unrestricted).
 func CapPlayForMaxRes(resp *PlayResponse, maxRes string) {
+	CapPlayForMaxResWithSecret("", resp, maxRes)
+}
+
+// CapPlayForMaxResWithSecret 除裁剪返回档位外，同时用带权限范围的 Scoped Token 重签剩余流地址，
+// 防止游客篡改 query 参数（如改为 mode=original 或 res=4k）绕过最高画质限制。
+func CapPlayForMaxResWithSecret(secret string, resp *PlayResponse, maxRes string) {
 	if resp == nil {
 		return
 	}
-	rank := func(r string) int {
-		switch strings.ToLower(strings.TrimSpace(r)) {
-		case "low":
-			return 1
-		case "high":
-			return 2
-		case "super":
-			return 3
-		case "4k":
-			return 4
-		default:
-			return 4
-		}
-	}
-	maxRank := rank(maxRes)
-	if maxRank >= 4 {
+	maxRank := ResolutionRank(maxRes)
+	if maxRank >= ResolutionRank("4k") {
 		return
 	}
 	resp.Original = nil
+	scopedTok := ""
+	if strings.TrimSpace(secret) != "" && strings.TrimSpace(resp.FileID) != "" {
+		scopedTok = SignScopedStreamToken(secret, resp.FileID, maxRes, false, 8*time.Hour)
+	}
 	var filtered []TranscodeStream
 	for _, t := range resp.Transcodes {
-		if rank(t.Resolution) <= maxRank {
+		if ResolutionRank(t.Resolution) <= maxRank {
+			if scopedTok != "" {
+				t.Stream302URL = fmt.Sprintf("/api/v1/stream/302/%s?res=%s&mode=transcode&token=%s",
+					url.PathEscape(resp.FileID), url.QueryEscape(t.Resolution), url.QueryEscape(scopedTok))
+				if t.M3U8URL != "" {
+					t.M3U8URL = fmt.Sprintf("/api/v1/stream/m3u8/%s?res=%s&token=%s",
+						url.PathEscape(resp.FileID), url.QueryEscape(t.Resolution), url.QueryEscape(scopedTok))
+				}
+			}
 			filtered = append(filtered, t)
 		}
 	}
 	resp.Transcodes = filtered
-	if rank(resp.RecommendedRes) > maxRank || strings.EqualFold(resp.RecommendedMode, "original") {
+	if ResolutionRank(resp.RecommendedRes) > maxRank || strings.EqualFold(resp.RecommendedMode, "original") {
 		if len(filtered) > 0 {
 			resp.RecommendedMode = "transcode"
 			resp.RecommendedRes = filtered[0].Resolution

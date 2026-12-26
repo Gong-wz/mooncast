@@ -705,10 +705,12 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
                             )
                         }.getOrElse { switchErr ->
                             if (switchErr is CancellationException) throw switchErr
-                            if (launchArgs.shareUrl.isNotBlank()) {
+                            val fallbackable = switchErr is com.mooncast.app.api.ApiException &&
+                                (switchErr.statusCode == 404 || switchErr.errCode == "not_found")
+                            if (fallbackable && launchArgs.shareUrl.isNotBlank()) {
                                 DiagnosticLog.w(
                                     "play",
-                                    "switchShareFile failed, rebuilding preview session: ${switchErr.message}"
+                                    "switchShareFile failed (session missing), rebuilding preview session: ${switchErr.message}"
                                 )
                                 rebuildPreview()
                             } else {

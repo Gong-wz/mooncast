@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -14,7 +15,10 @@ import (
 const (
 	tvQRTTL          = 5 * time.Minute
 	tvClientTokenTTL = 30 * 24 * time.Hour
+	tvQRMaxSessions  = 500
 )
+
+var errTVQRStoreFull = errors.New("tv qr session capacity reached")
 
 // ---- TV 扫码登录配对（内存态，5 分钟有效期，confirmed 后一次性防重放） ----
 
@@ -82,6 +86,9 @@ func (s *tvQRStore) start() (string, int, error) {
 		s.sessions = make(map[string]*tvQRSession)
 	}
 	s.pruneLocked(now)
+	if len(s.sessions) >= tvQRMaxSessions {
+		return "", 0, errTVQRStoreFull
+	}
 	s.sessions[code] = &tvQRSession{
 		code:      code,
 		status:    "waiting",
@@ -182,6 +189,10 @@ func (s *tvQRStore) confirm(code, token string, user *tvQRUser) tvQRConfirmState
 func (h *Handler) startTVQR(w http.ResponseWriter, r *http.Request) {
 	code, expiresIn, err := h.getTVQRStore().start()
 	if err != nil {
+		if errors.Is(err, errTVQRStoreFull) {
+			writeJSONError(w, http.StatusTooManyRequests, "rate_limited", "当前扫码配对请求过多，请稍后再试")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "internal", "生成 TV 配对码失败")
 		return
 	}

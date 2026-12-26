@@ -63,11 +63,30 @@ func requestErrorMetaMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+const (
+	defaultMaxRequestBodyBytes  int64 = 1 << 20 // 1 MB 常规 API 上限，防单请求 OOM
+	subtitleMaxRequestBodyBytes int64 = 4 << 20 // 4 MB 字幕上传/采纳放宽
+)
+
+func maxRequestBodyMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			limit := defaultMaxRequestBodyBytes
+			if strings.HasPrefix(r.URL.Path, "/api/v1/subtitles/") {
+				limit = subtitleMaxRequestBodyBytes
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func NewRouter(h *Handler) http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 	r.Use(requestErrorMetaMiddleware)
 	r.Use(trustedRealIPMiddleware)
+	r.Use(maxRequestBodyMiddleware)
 	if h.ipLimiter != nil {
 		r.Use(h.ipLimiter.Middleware)
 	}
@@ -100,7 +119,6 @@ func NewRouter(h *Handler) http.Handler {
 		// 海报静态资源缓存（浏览器 <img> 标签直接加载）
 		api.Get("/scraper/thumb/{token}", h.scraperThumbnail)
 		api.Get("/posters/{filename}", h.servePoster)
-		api.Get("/douban/poster", h.serveDoubanPoster)
 
 		// 1. 游客可选鉴权路由（/auth/me 始终放行以同步门禁状态；其余业务接口受 require_login 总开关控制）
 		api.Group(func(pub chi.Router) {
@@ -112,6 +130,7 @@ func NewRouter(h *Handler) http.Handler {
 				guest.Get("/public/stats", h.publicStats)
 				guest.Get("/douban/home", h.doubanHome)
 				guest.Get("/douban/category", h.doubanCategory)
+				guest.Get("/douban/poster", h.serveDoubanPoster)
 				guest.Post("/logs/player", h.reportPlayerLog)
 				guest.Get("/search", h.search)
 				guest.Post("/share/inspect", h.inspectShare)

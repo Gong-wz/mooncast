@@ -270,8 +270,9 @@ func (h *Handler) publicStats(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	ip := clientIPOf(r)
+	now := time.Now()
 	if h.loginLimiter != nil {
-		if locked, _ := h.loginLimiter.IsLocked(ip, time.Now()); locked {
+		if locked, _ := h.loginLimiter.IsLocked(ip, now); locked {
 			h.logSecurityBlock(r, "login_locked", "登录失败次数过多已临时锁定 IP", "")
 			writeJSONError(w, http.StatusTooManyRequests, "rate_limited", "登录尝试过于频繁，请 3 分钟后再试")
 			return
@@ -286,6 +287,14 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "validation", "请求格式无效")
 		return
 	}
+	trimmedUser := strings.TrimSpace(body.Username)
+	if h.loginLimiter != nil && trimmedUser != "" {
+		if locked, _ := h.loginLimiter.IsAccountLocked(trimmedUser, now); locked {
+			h.logSecurityBlock(r, "account_login_locked", "账号登录失败次数过多已临时锁定", "username="+trimmedUser)
+			writeJSONError(w, http.StatusTooManyRequests, "rate_limited", "该账号登录失败次数过多，请 15 分钟后再试")
+			return
+		}
+	}
 	u, err := h.auth.VerifyCredentials(r.Context(), body.Username, body.Password)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal", err.Error())
@@ -293,18 +302,20 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	}
 	if u == nil {
 		if h.loginLimiter != nil {
-			h.loginLimiter.RecordFailure(ip, time.Now())
+			h.loginLimiter.RecordFailure(ip, now)
+			h.loginLimiter.RecordAccountFailure(trimmedUser, now)
 		}
-		h.logSecurityBlock(r, "login_failed", "用户登录失败（凭证错误或账号已停用）", "username="+strings.TrimSpace(body.Username))
+		h.logSecurityBlock(r, "login_failed", "用户登录失败（凭证错误或账号已停用）", "username="+trimmedUser)
 		writeJSONError(w, http.StatusUnauthorized, "invalid_credentials", "用户名或密码错误，或账号已停用")
 		return
 	}
 	if h.loginLimiter != nil {
 		h.loginLimiter.RecordSuccess(ip)
+		h.loginLimiter.RecordAccountSuccess(u.Username)
 	}
 	tokenTTL := 7 * 24 * time.Hour
 	switch strings.ToLower(strings.TrimSpace(body.ClientType)) {
-	case "apk", "android", "tv", "desktop":
+	case "apk", "android", "android_mobile", "android_tv", "tv", "desktop":
 		tokenTTL = 30 * 24 * time.Hour
 	}
 	tok, err := h.auth.IssueTokenWithTTL(r.Context(), u, tokenTTL)
@@ -791,7 +802,7 @@ func (h *Handler) preparePreview(w http.ResponseWriter, r *http.Request) {
 	if claims == nil {
 		_ = h.db.RecordGuestPreview(r.Context(), ip, req.VisitorID, res.Session.SharePwdID)
 		h.db.DemoteGuestActivePreviews(r.Context(), req.VisitorID, res.Session.ID)
-		quark.CapPlayForMaxRes(res.Play, h.guestMaxRes(r.Context()))
+		h.play.CapPlayForGuest(r.Context(), res.Play, h.guestMaxRes(r.Context()))
 	}
 	uName := "guest"
 	if claims != nil {
@@ -915,7 +926,7 @@ func (h *Handler) resolvePlay(w http.ResponseWriter, r *http.Request) {
 	if clientType == "" {
 		clientType = "web"
 	}
-	nativeClient := clientType == "apk" || clientType == "android" || clientType == "tv" || clientType == "desktop"
+	nativeClient := clientType == "apk" || clientType == "android" || clientType == "android_mobile" || clientType == "android_tv" || clientType == "tv" || clientType == "desktop"
 	trustedDirect := GetClaims(r.Context()) != nil && nativeClient
 	var res *quark.PlayResponse
 	var err error
@@ -939,7 +950,7 @@ func (h *Handler) resolvePlay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if GetClaims(r.Context()) == nil {
-		quark.CapPlayForMaxRes(res, h.guestMaxRes(r.Context()))
+		h.play.CapPlayForGuest(r.Context(), res, h.guestMaxRes(r.Context()))
 	}
 	uName := "guest"
 	if claims := GetClaims(r.Context()); claims != nil {
@@ -959,7 +970,8 @@ func (h *Handler) resolvePlay(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) stream302(w http.ResponseWriter, r *http.Request) {
 	fid := chi.URLParam(r, "fid")
 	token := r.URL.Query().Get("token")
-	if !h.play.VerifyToken(r.Context(), fid, token) {
+	scope, ok := h.play.ParseToken(r.Context(), fid, token)
+	if !ok {
 		if h.logMgr != nil {
 			h.logMgr.LogPlayerEvent(logger.PlayerLogEntry{
 				Level:        "WARN",
@@ -975,6 +987,19 @@ func (h *Handler) stream302(w http.ResponseWriter, r *http.Request) {
 	}
 	res := r.URL.Query().Get("res")
 	mode := r.URL.Query().Get("mode")
+	if strings.EqualFold(strings.TrimSpace(mode), "original") {
+		if !scope.AllowOriginal {
+			writeJSONError(w, http.StatusForbidden, "forbidden", "当前访问权限不允许播放原画流")
+			return
+		}
+	} else {
+		if strings.TrimSpace(res) == "" {
+			res = scope.MaxRes
+		} else if quark.ResolutionRank(res) > quark.ResolutionRank(scope.MaxRes) {
+			writeJSONError(w, http.StatusForbidden, "forbidden", "当前访问权限不允许播放高于限定的画质")
+			return
+		}
+	}
 	route, err := h.play.Serve302WithRoute(w, r, fid, res, mode)
 	if err != nil {
 		if h.logMgr != nil {
@@ -998,7 +1023,8 @@ func (h *Handler) stream302(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) streamOriginal(w http.ResponseWriter, r *http.Request) {
 	fid := chi.URLParam(r, "fid")
 	token := r.URL.Query().Get("token")
-	if !h.play.VerifyToken(r.Context(), fid, token) {
+	scope, ok := h.play.ParseToken(r.Context(), fid, token)
+	if !ok {
 		if h.logMgr != nil {
 			h.logMgr.LogPlayerEvent(logger.PlayerLogEntry{
 				Level:        "WARN",
@@ -1010,6 +1036,10 @@ func (h *Handler) streamOriginal(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		writeJSONError(w, http.StatusUnauthorized, "invalid_stream_token", "播放凭证无效或已过期")
+		return
+	}
+	if !scope.AllowOriginal {
+		writeJSONError(w, http.StatusForbidden, "forbidden", "当前访问权限不允许播放原画流")
 		return
 	}
 	route, err := h.play.ServeOriginalProxyWithRoute(w, r, fid)
@@ -1037,11 +1067,18 @@ func (h *Handler) streamOriginal(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) streamM3U8(w http.ResponseWriter, r *http.Request) {
 	fid := chi.URLParam(r, "fid")
 	token := r.URL.Query().Get("token")
-	if !h.play.VerifyToken(r.Context(), fid, token) {
+	scope, ok := h.play.ParseToken(r.Context(), fid, token)
+	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "invalid_stream_token", "播放凭证无效或已过期")
 		return
 	}
 	res := r.URL.Query().Get("res")
+	if strings.TrimSpace(res) == "" {
+		res = scope.MaxRes
+	} else if quark.ResolutionRank(res) > quark.ResolutionRank(scope.MaxRes) {
+		writeJSONError(w, http.StatusForbidden, "forbidden", "当前访问权限不允许播放高于限定的画质")
+		return
+	}
 	route, err := h.play.ServeM3U8ManifestWithRoute(w, r, fid, res)
 	if err != nil {
 		if h.logMgr != nil {
@@ -1114,7 +1151,7 @@ func (h *Handler) switchShareFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if GetClaims(r.Context()) == nil {
-		quark.CapPlayForMaxRes(res.Play, h.guestMaxRes(r.Context()))
+		h.play.CapPlayForGuest(r.Context(), res.Play, h.guestMaxRes(r.Context()))
 	}
 	if h.logMgr != nil {
 		uName := "guest"
@@ -1673,11 +1710,9 @@ func (h *Handler) deleteLibraryItem(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(toDelete) > 0 && h.quark != nil {
 			go func(fids []string) {
-				bg, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				bg, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				for _, fid := range fids {
-					_ = h.quark.PermanentDelete(bg, []string{fid})
-				}
+				_ = h.quark.PermanentDelete(bg, fids)
 			}(toDelete)
 		}
 	}
@@ -1745,20 +1780,105 @@ func (h *Handler) listSubscriptions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, subs)
 }
 
+func sanitizeSubscriptionTargetPath(raw string, userID int64, isAdmin bool, taskName string) (string, error) {
+	defaultPrefix := "/MoonCast_Library/u_" + strconv.FormatInt(userID, 10) + "/"
+	cleanTask := strings.ReplaceAll(strings.TrimSpace(taskName), "\\", "/")
+	cleanTask = strings.ReplaceAll(cleanTask, "..", "")
+	cleanTask = strings.Trim(cleanTask, "/")
+	if cleanTask == "" {
+		cleanTask = "Untitled"
+	}
+
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return defaultPrefix + "TV/" + cleanTask, nil
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	segs := strings.Split(s, "/")
+	var cleanSegs []string
+	for _, seg := range segs {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return "", fmt.Errorf("保存路径不能包含非法上级目录引用")
+		}
+		cleanSegs = append(cleanSegs, seg)
+	}
+	normalized := "/" + strings.Join(cleanSegs, "/")
+	if !isAdmin {
+		if !strings.HasPrefix(normalized, defaultPrefix) {
+			return "", fmt.Errorf("普通用户的追更保存路径必须位于 %s 之下", defaultPrefix)
+		}
+	}
+	return normalized, nil
+}
+
 func (h *Handler) upsertSubscription(w http.ResponseWriter, r *http.Request) {
 	claims := GetClaims(r.Context())
-	var sub database.TVSubscription
-	if err := json.NewDecoder(r.Body).Decode(&sub); err != nil {
+	var dto struct {
+		ID             int64  `json:"id"`
+		TaskName       string `json:"task_name"`
+		ShareURL       string `json:"share_url"`
+		SharePwd       string `json:"share_pwd"`
+		ShareSubPath   string `json:"share_sub_path"`
+		TargetPath     string `json:"target_path"`
+		IncludeRegex   string `json:"include_regex"`
+		ReplacePattern string `json:"replace_pattern"`
+		RunWeeks       string `json:"run_weeks"`
+		EndDate        string `json:"end_date"`
+		Enabled        *bool  `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "validation", "请求格式无效")
 		return
 	}
-	if strings.TrimSpace(sub.TaskName) == "" || strings.TrimSpace(sub.ShareURL) == "" {
+	taskName := strings.TrimSpace(dto.TaskName)
+	shareURL := strings.TrimSpace(dto.ShareURL)
+	if taskName == "" || shareURL == "" {
 		writeJSONError(w, http.StatusBadRequest, "validation", "剧名与分享链接不能为空")
 		return
 	}
-	sub.UserID = claims.UserID
-	if sub.TargetPath == "" {
-		sub.TargetPath = "/MoonCast_Library/u_" + strconv.FormatInt(claims.UserID, 10) + "/TV/" + strings.TrimSpace(sub.TaskName)
+	isAdmin := strings.EqualFold(claims.Role, "admin")
+	targetPath, perr := sanitizeSubscriptionTargetPath(dto.TargetPath, claims.UserID, isAdmin, taskName)
+	if perr != nil {
+		writeJSONError(w, http.StatusForbidden, "forbidden", perr.Error())
+		return
+	}
+
+	var sub database.TVSubscription
+	if dto.ID > 0 {
+		existing, err := h.db.GetSubscription(r.Context(), dto.ID)
+		if err != nil || existing == nil {
+			writeJSONError(w, http.StatusNotFound, "not_found", "追更任务不存在")
+			return
+		}
+		if existing.UserID != claims.UserID {
+			writeJSONError(w, http.StatusForbidden, "forbidden", "无权修改他人追更任务")
+			return
+		}
+		sub = *existing
+	} else {
+		sub.UserID = claims.UserID
+		sub.Enabled = true
+	}
+	sub.TaskName = taskName
+	sub.ShareURL = shareURL
+	sub.SharePwd = strings.TrimSpace(dto.SharePwd)
+	sub.ShareSubPath = strings.TrimSpace(dto.ShareSubPath)
+	sub.TargetPath = targetPath
+	sub.IncludeRegex = dto.IncludeRegex
+	sub.ReplacePattern = dto.ReplacePattern
+	if strings.TrimSpace(dto.RunWeeks) != "" {
+		sub.RunWeeks = dto.RunWeeks
+	}
+	sub.EndDate = dto.EndDate
+	if dto.Enabled != nil {
+		sub.Enabled = *dto.Enabled
 	}
 	if _, err := h.db.UpsertSubscription(r.Context(), &sub); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal", err.Error())
@@ -1818,7 +1938,13 @@ func (h *Handler) patchSubscription(w http.ResponseWriter, r *http.Request) {
 		sub.ShareSubPath = strings.TrimSpace(*patch.ShareSubPath)
 	}
 	if patch.TargetPath != nil {
-		sub.TargetPath = *patch.TargetPath
+		isAdmin := strings.EqualFold(claims.Role, "admin")
+		cleanTarget, perr := sanitizeSubscriptionTargetPath(*patch.TargetPath, claims.UserID, isAdmin, sub.TaskName)
+		if perr != nil {
+			writeJSONError(w, http.StatusForbidden, "forbidden", perr.Error())
+			return
+		}
+		sub.TargetPath = cleanTarget
 	}
 	if patch.IncludeRegex != nil {
 		sub.IncludeRegex = *patch.IncludeRegex
@@ -2198,9 +2324,18 @@ func (h *Handler) resumeHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 1. 优先尝试直接用记录里的 quark_fid 播放（影库文件或未过期临时缓存）
+	// 1. 优先尝试直接用记录里的 quark_fid 播放（先校验归属权，防历史记录伪造 FID 越权播放）
 	if item.QuarkFID != "" {
-		if playResp, perr := h.play.ResolvePlay(r.Context(), item.QuarkFID, clientType, r.UserAgent()); perr == nil {
+		hasAccess, aerr := h.db.HasFIDAccess(r.Context(), item.QuarkFID, claims.UserID, "")
+		if aerr == nil && hasAccess {
+			var playResp *quark.PlayResponse
+			var perr error
+			if isNativePlaybackClient(clientType) {
+				playResp, perr = h.play.ResolvePlayForNative(r.Context(), item.QuarkFID, clientType, r.UserAgent(), true)
+			} else {
+				playResp, perr = h.play.ResolvePlay(r.Context(), item.QuarkFID, clientType, r.UserAgent())
+			}
+			if perr == nil {
 			var subs []lifecycle.CloudSubtitle
 			var matchedSession *database.PreviewSession
 			var libID int64
@@ -2271,6 +2406,7 @@ func (h *Handler) resumeHistory(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, resp)
 			return
+			}
 		}
 	}
 
@@ -4169,6 +4305,14 @@ func (h *Handler) getRoom(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
 	rm, ok := h.roomHub.GetRoom(id)
 	if !ok {
+		writeJSONError(w, http.StatusNotFound, "room_not_found", "房间不存在或已解散")
+		return
+	}
+	if allowed, err := rm.CanAccess(claims.UserID); !allowed {
+		if errors.Is(err, room.ErrRoomFull) {
+			writeJSONError(w, http.StatusConflict, "room_full", err.Error())
+			return
+		}
 		writeJSONError(w, http.StatusNotFound, "room_not_found", "房间不存在或已解散")
 		return
 	}

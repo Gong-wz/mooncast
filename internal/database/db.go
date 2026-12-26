@@ -1657,8 +1657,8 @@ func (d *DB) UpsertSubscription(ctx context.Context, s *TVSubscription) (int64, 
 	}
 	if s.ID > 0 {
 		_, err := d.sql.ExecContext(ctx,
-			`UPDATE tv_subscriptions SET user_id=?, media_item_id=?, task_name=?, share_url=?, share_pwd=?, share_sub_path=?, target_dir_fid=?, target_path=?, include_regex=?, replace_pattern=?, run_weeks=?, end_date=?, last_check_at=?, last_episode_count=?, last_status=?, enabled=? WHERE id=?`,
-			s.UserID, s.MediaItemID, s.TaskName, s.ShareURL, s.SharePwd, s.ShareSubPath, s.TargetDirFID, s.TargetPath, s.IncludeRegex, s.ReplacePattern, s.RunWeeks, s.EndDate, s.LastCheckAt, s.LastEpisodeCount, s.LastStatus, en, s.ID)
+			`UPDATE tv_subscriptions SET media_item_id=?, task_name=?, share_url=?, share_pwd=?, share_sub_path=?, target_dir_fid=?, target_path=?, include_regex=?, replace_pattern=?, run_weeks=?, end_date=?, last_check_at=?, last_episode_count=?, last_status=?, enabled=? WHERE id=? AND user_id=?`,
+			s.MediaItemID, s.TaskName, s.ShareURL, s.SharePwd, s.ShareSubPath, s.TargetDirFID, s.TargetPath, s.IncludeRegex, s.ReplacePattern, s.RunWeeks, s.EndDate, s.LastCheckAt, s.LastEpisodeCount, s.LastStatus, en, s.ID, s.UserID)
 		return s.ID, err
 	}
 	res, err := d.sql.ExecContext(ctx,

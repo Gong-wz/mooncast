@@ -128,15 +128,93 @@ func (c *Client) GetFileInfo(ctx context.Context, fileID string) (*domain.FileIt
 	return &item, nil
 }
 
+func (c *Client) getCachedDownload(apiBase, fileID string) (*downloadEntry, bool) {
+	key := apiBase + "|" + fileID
+	now := time.Now()
+	c.dlMu.Lock()
+	defer c.dlMu.Unlock()
+	if c.dlCache == nil {
+		return nil, false
+	}
+	item, ok := c.dlCache[key]
+	if !ok || !now.Before(item.expiresAt) {
+		return nil, false
+	}
+	cp := item.entry
+	return &cp, true
+}
+
+func (c *Client) setCachedDownload(apiBase, fileID string, entry downloadEntry) {
+	key := apiBase + "|" + fileID
+	now := time.Now()
+	c.dlMu.Lock()
+	defer c.dlMu.Unlock()
+	if c.dlCache == nil {
+		c.dlCache = make(map[string]cachedDownloadEntry)
+	}
+	if len(c.dlCache) > 512 {
+		for k, v := range c.dlCache {
+			if !now.Before(v.expiresAt) {
+				delete(c.dlCache, k)
+			}
+		}
+		if len(c.dlCache) > 512 {
+			c.dlCache = make(map[string]cachedDownloadEntry)
+		}
+	}
+	c.dlCache[key] = cachedDownloadEntry{
+		entry:     entry,
+		expiresAt: now.Add(downloadCacheTTL),
+	}
+}
+
+// InvalidateDownloadCache 主动清除指定文件的下载直链缓存（上游返回 401/403 时触发重签）。
+func (c *Client) InvalidateDownloadCache(fileID string) {
+	id := strings.TrimSpace(fileID)
+	if c == nil || id == "" {
+		return
+	}
+	c.dlMu.Lock()
+	if c.dlCache != nil {
+		delete(c.dlCache, baseURL+"|"+id)
+		delete(c.dlCache, profileMemberURL+"|"+id)
+	}
+	c.dlMu.Unlock()
+}
+
+func (c *Client) resolveDownloadEntryCached(ctx context.Context, apiBase, fileID string) (*downloadEntry, error) {
+	if cached, ok := c.getCachedDownload(apiBase, fileID); ok {
+		return cached, nil
+	}
+	key := apiBase + "|" + fileID
+	v, err, _ := c.dlSF.Do(key, func() (any, error) {
+		if cached, ok := c.getCachedDownload(apiBase, fileID); ok {
+			return cached, nil
+		}
+		entry, err := c.requestDownloadOnceTo(ctx, apiBase, fileID)
+		if err != nil && c.consumeCookieChanged() {
+			entry, err = c.requestDownloadOnceTo(ctx, apiBase, fileID)
+		}
+		if err != nil {
+			return nil, err
+		}
+		c.setCachedDownload(apiBase, fileID, *entry)
+		cp := *entry
+		return &cp, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	cp := *(v.(*downloadEntry))
+	return &cp, nil
+}
+
 func (c *Client) ResolveDownload(ctx context.Context, fileID string, ua string) (*domain.DownloadInfo, error) {
 	id := strings.TrimSpace(fileID)
 	if id == "" {
 		return nil, domain.Errorf(domain.CodeValidation, "file_id 不能为空")
 	}
-	entry, err := c.requestDownloadOnce(ctx, id)
-	if err != nil && c.consumeCookieChanged() {
-		entry, err = c.requestDownloadOnce(ctx, id)
-	}
+	entry, err := c.resolveDownloadEntryCached(ctx, baseURL, id)
 	if err != nil {
 		return nil, err
 	}
@@ -170,16 +248,13 @@ func (c *Client) requestDownloadOnceTo(ctx context.Context, apiBase, fileID stri
 	return &entries[0], nil
 }
 
-// ResolvePCDownload 走 drive-pc.quark.cn 签发 dl-pc-zb 高速直链（仅返回 URL+头，不转发字节）。
+// ResolvePCDownload 走 drive-pc.quark.cn 签发 dl-pc-zb 高速直链（仅返回 URL+头，不转发字节），带 3 分钟缓存与 singleflight。
 func (c *Client) ResolvePCDownload(ctx context.Context, fileID string) (*domain.DownloadInfo, error) {
 	id := strings.TrimSpace(fileID)
 	if id == "" {
 		return nil, domain.Errorf(domain.CodeValidation, "file_id 不能为空")
 	}
-	entry, err := c.requestDownloadOnceTo(ctx, profileMemberURL, id)
-	if err != nil && c.consumeCookieChanged() {
-		entry, err = c.requestDownloadOnceTo(ctx, profileMemberURL, id)
-	}
+	entry, err := c.resolveDownloadEntryCached(ctx, profileMemberURL, id)
 	if err != nil {
 		return nil, err
 	}
@@ -237,20 +312,28 @@ func (c *Client) trashFiles(ctx context.Context, ids []string) error {
 	return lastErr
 }
 
-// PermanentDelete 移入回收站并彻底清理回收站对应记录（照搬 LitePan permanentDelete）。
+const permanentDeleteBatchSize = 50
+
+// PermanentDelete 按 50 个 FID 一批移入回收站并一次性清理回收站对应记录，避免逐条全量翻页扫回收站。
 func (c *Client) PermanentDelete(ctx context.Context, fileIDs []string) error {
 	ids := normalizeIDs(fileIDs)
 	if len(ids) == 0 {
 		return nil
 	}
-	if len(ids) > 1 {
-		for _, id := range ids {
-			if err := c.PermanentDelete(ctx, []string{id}); err != nil {
-				return err
-			}
+	for start := 0; start < len(ids); start += permanentDeleteBatchSize {
+		end := start + permanentDeleteBatchSize
+		if end > len(ids) {
+			end = len(ids)
 		}
-		return nil
+		batch := ids[start:end]
+		if err := c.permanentDeleteBatch(ctx, batch); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func (c *Client) permanentDeleteBatch(ctx context.Context, ids []string) error {
 	if err := c.trashFiles(ctx, ids); err != nil {
 		return err
 	}
@@ -358,7 +441,7 @@ func (c *Client) MoveFiles(ctx context.Context, fileIDs []string, targetParentID
 	return c.awaitMoveConsistency(ctx, ids, sourceParentID, targetParentID)
 }
 
-func (c *Client) awaitMoveConsistency(ctx context.Context, fileIDs []string, sourceParentID, targetParentID string) error {
+func (c *Client) awaitMoveConsistency(ctx context.Context, fileIDs []string, sourceParentID, _ string) error {
 	if sourceParentID == "" {
 		return nil
 	}
@@ -366,7 +449,7 @@ func (c *Client) awaitMoveConsistency(ctx context.Context, fileIDs []string, sou
 	for _, id := range fileIDs {
 		want[id] = struct{}{}
 	}
-	for attempt := 0; attempt < 12; attempt++ {
+	for attempt := 0; attempt < 8; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -375,17 +458,12 @@ func (c *Client) awaitMoveConsistency(ctx context.Context, fileIDs []string, sou
 			return err
 		}
 		if left == 0 {
-			if inTarget, err := c.countFilesInParent(ctx, targetParentID, want); err == nil && inTarget > 0 {
-				return nil
-			}
-			if attempt >= 4 {
-				return nil
-			}
+			return nil
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(500 * time.Millisecond):
 		}
 	}
 	return nil

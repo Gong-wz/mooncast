@@ -11,8 +11,12 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.security.SecureRandom
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 手机扫码推到电视的配置包。任意字段均可选，电视端按有值的项落地。
@@ -38,6 +42,7 @@ data class TvPushResult(val ok: Boolean, val message: String)
  */
 class TvPairingServer(
     private val context: Context,
+    private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
     private val onPayloadReceived: (TvPairingPayload) -> TvPushResult
 ) {
     private val running = AtomicBoolean(false)
@@ -45,23 +50,33 @@ class TvPairingServer(
     // 配对页是短生命周期的本地服务：固定线程池避免局域网大量连接把线程打爆
     private val executor = Executors.newFixedThreadPool(4)
     private val acceptExecutor = Executors.newSingleThreadExecutor()
+    private val watchdog: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    private val lastActivityAt = AtomicLong(0L)
+
+    /** 本次配对二维码的 128-bit 随机路径令牌，防止未扫码局域网设备直接访问 /push 覆盖配置。 */
+    val sessionToken: String = newSessionToken()
+    private val basePath: String get() = "/p/$sessionToken/"
 
     var listenPort: Int = 0
         private set
 
     fun start(): String? {
         if (running.get()) {
+            lastActivityAt.set(System.currentTimeMillis())
             val ip = findLanIpv4(context) ?: return null
-            return "http://$ip:$listenPort/"
+            return "http://$ip:$listenPort$basePath"
         }
         return runCatching {
             val ss = ServerSocket(0)
             serverSocket = ss
             listenPort = ss.localPort
+            lastActivityAt.set(System.currentTimeMillis())
             running.set(true)
             acceptExecutor.submit { acceptLoop(ss) }
+            val interval = minOf(30_000L, (idleTimeoutMs / 3).coerceAtLeast(100L))
+            watchdog.scheduleWithFixedDelay({ checkIdle() }, interval, interval, TimeUnit.MILLISECONDS)
             val ip = findLanIpv4(context) ?: "127.0.0.1"
-            "http://$ip:$listenPort/"
+            "http://$ip:$listenPort$basePath"
         }.getOrNull()
     }
 
@@ -71,6 +86,14 @@ class TvPairingServer(
         serverSocket = null
         runCatching { acceptExecutor.shutdownNow() }
         runCatching { executor.shutdownNow() }
+        runCatching { watchdog.shutdownNow() }
+    }
+
+    private fun checkIdle() {
+        if (!running.get()) return
+        if (System.currentTimeMillis() - lastActivityAt.get() >= idleTimeoutMs) {
+            stop()
+        }
     }
 
     private fun acceptLoop(ss: ServerSocket) {
@@ -91,7 +114,8 @@ class TvPairingServer(
             val requestLine = reader.readLine() ?: return
             val parts = requestLine.split(" ")
             val method = parts.getOrNull(0)?.uppercase() ?: "GET"
-            val path = parts.getOrNull(1) ?: "/"
+            val rawPath = parts.getOrNull(1) ?: "/"
+            val path = rawPath.substringBefore('?')
 
             var contentLength = 0
             var contentType = ""
@@ -107,7 +131,13 @@ class TvPairingServer(
                 }
             }
 
-            if (method == "POST" && path.startsWith("/push")) {
+            if (!hasValidToken(path)) {
+                sendHtml(client, "404 Not Found", buildExpiredHtml())
+                return
+            }
+            lastActivityAt.set(System.currentTimeMillis())
+
+            if (method == "POST" && path == basePath + "push") {
                 val buf = CharArray(contentLength.coerceIn(0, 65536))
                 var readTotal = 0
                 while (readTotal < buf.size) {
@@ -120,11 +150,26 @@ class TvPairingServer(
                 val result = runCatching { onPayloadReceived(payload) }
                     .getOrElse { TvPushResult(false, "电视端处理失败：${it.message ?: "未知错误"}") }
                 sendHtml(client, "200 OK", buildResultHtml(result))
-            } else {
+            } else if (method == "GET" || method == "HEAD") {
                 sendHtml(client, "200 OK", buildPairingFormHtml())
+            } else {
+                sendHtml(client, "404 Not Found", buildExpiredHtml())
             }
         }
     }
+
+    private fun hasValidToken(path: String): Boolean {
+        if (!path.startsWith(basePath)) return false
+        val tail = path.removePrefix(basePath)
+        return tail.isEmpty() || tail == "push"
+    }
+
+    private fun buildExpiredHtml(): String = """
+        <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>配对链接已失效</title></head>
+        <body style="background:#0B1120;color:#94A3B8;font-family:-apple-system,sans-serif;padding:40px 20px;text-align:center">
+        <h2 style="color:#F8FAFC">配对二维码已过期或无效</h2><p>请重新扫描电视屏幕上的最新二维码</p></body></html>
+    """.trimIndent()
 
     private fun parsePayload(rawBody: String, contentType: String): TvPairingPayload {
         if (contentType.contains("application/json")) {
@@ -199,7 +244,7 @@ class TvPairingServer(
           <div class="wrap"><div class="card">
             <h2>月映 · MoonCast TV</h2>
             <p class="sub">填写账号密码后点「确认登录」，电视端会立即连通并登录</p>
-            <form method="POST" action="/push">
+            <form method="POST" action="${basePath}push">
               <label>月映服务器地址</label>
               <input name="server_url" placeholder="http://192.168.1.100:5220" autocomplete="off" inputmode="url" />
               <label>月映账号</label>
@@ -238,12 +283,20 @@ class TvPairingServer(
         <body><div class="wrap"><div class="card">
           <h2>$icon $title</h2>
           <p>$escaped</p>
-          <a href="/">返回重新填写</a>
+          <a href="$basePath">返回重新填写</a>
         </div></div></body></html>
         """.trimIndent()
     }
 
     companion object {
+        const val DEFAULT_IDLE_TIMEOUT_MS = 10 * 60 * 1000L
+
+        private fun newSessionToken(): String {
+            val bytes = ByteArray(16)
+            SecureRandom().nextBytes(bytes)
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
+
         /**
          * 取电视本机当前用于联网的局域网 IPv4。
          *

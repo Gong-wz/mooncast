@@ -815,7 +815,8 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
           nextCursorRef.current = nextCur;
           setHasMore(canContinue);
 
-          if (canContinue && nextList.length < AUTO_FILL_TARGET) {
+          const rateLimited = Boolean(res.stats?.rate_limited);
+          if (canContinue && !rateLimited && nextList.length < AUTO_FILL_TARGET) {
             scheduleAutoFill(seq, kw, nextCur);
           } else {
             setAutoFilling(false);
@@ -890,7 +891,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
         nextCursorRef.current = nextCur;
         setHasMore(more);
 
-        if (more && firstItems.length < AUTO_FILL_TARGET) {
+        if (more && !res.stats?.rate_limited && firstItems.length < AUTO_FILL_TARGET) {
           scheduleAutoFill(seq, trimmed, nextCur);
         }
       } catch (err: unknown) {

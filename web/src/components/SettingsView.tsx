@@ -747,16 +747,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify, onAccessPo
       setNewDisplay('');
       setNewUserPwd('');
       onNotify('用户已创建');
-      load();
+      await refreshUsers();
     } catch (err: unknown) {
       onNotify(err instanceof Error ? err.message : '创建用户失败', 'error');
+    }
+  };
+
+  const refreshUsers = async () => {
+    try {
+      const list = await api.adminListUsers();
+      setUsers(list || []);
+    } catch {
+      // ignore
     }
   };
 
   const toggleDisableUser = async (u: AdminUser) => {
     try {
       await api.adminPatchUser(u.id, { disabled: !u.disabled });
-      load();
+      await refreshUsers();
     } catch (err: unknown) {
       onNotify(err instanceof Error ? err.message : '操作失败', 'error');
     }
@@ -765,7 +774,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify, onAccessPo
   const toggleUserRole = async (u: AdminUser) => {
     try {
       await api.adminPatchUser(u.id, { role: u.role === 'admin' ? 'user' : 'admin' });
-      load();
+      await refreshUsers();
     } catch (err: unknown) {
       onNotify(err instanceof Error ? err.message : '修改角色失败', 'error');
     }
@@ -775,7 +784,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify, onAccessPo
     try {
       await api.adminDeleteUser(u.id);
       onNotify(`已删除用户 ${u.username}`);
-      load();
+      await refreshUsers();
     } catch (err: unknown) {
       onNotify(err instanceof Error ? err.message : '删除失败', 'error');
     }

@@ -15,6 +15,9 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+	"golang.org/x/time/rate"
+
 	"mooncast/internal/domain"
 	"mooncast/internal/httpx"
 	"mooncast/internal/logger"
@@ -38,6 +41,7 @@ const (
 	deviceGPU           = "Adreno (TM) 550"
 	activityRect        = "{}"
 	downloadTTL         = 5 * time.Minute
+	streamingCacheTTL   = 3 * time.Minute
 	originalDownloadTTL = 30 * time.Minute
 	codeTimeout         = 300
 	readLimit           = 8 << 20
@@ -48,11 +52,18 @@ type cachedOriginalDownload struct {
 	expiresAt time.Time
 }
 
+type cachedStreamingQualities struct {
+	list      []StreamingQuality
+	best      *streamingResult
+	expiresAt time.Time
+}
+
 // Client 是夸克 TV 开放接口的最小客户端，只承载播放接管所需能力。
 type TVClient struct {
-	http *http.Client
-	log  *slog.Logger
-	cb   *CircuitBreaker
+	http    *http.Client
+	log     *slog.Logger
+	cb      *CircuitBreaker
+	limiter *rate.Limiter
 
 	errLogMu      sync.Mutex
 	errLogWindows map[string]*tvErrLogWindow
@@ -62,14 +73,20 @@ type TVClient struct {
 	codeBase string
 
 	mu             sync.Mutex
+	refreshMu      sync.Mutex
 	deviceID       string
 	queryToken     string
 	refreshToken   string
 	accessToken    string
 	tokenExpiresAt time.Time
 
+	streamMu    sync.Mutex
+	streamCache map[string]cachedStreamingQualities
+	streamSF    singleflight.Group
+
 	origMu    sync.Mutex
 	origCache map[string]cachedOriginalDownload
+	origSF    singleflight.Group
 }
 
 // NewClient 以持久化的 TV 凭证构造客户端。deviceID 为空时自动生成。
@@ -79,12 +96,14 @@ func NewTVClient(deviceID, refreshToken, accessToken string, tokenExpiresAt time
 	}
 	return &TVClient{
 		http:           httpx.NewClient(httpx.ClientOptions{Timeout: 30 * time.Second}),
+		limiter:        rate.NewLimiter(rate.Limit(5), 10),
 		apiBase:        apiURL,
 		codeBase:       codeAPI,
 		deviceID:       deviceID,
 		refreshToken:   refreshToken,
 		accessToken:    accessToken,
 		tokenExpiresAt: tokenExpiresAt,
+		streamCache:    make(map[string]cachedStreamingQualities),
 		origCache:      make(map[string]cachedOriginalDownload),
 	}
 }
@@ -196,6 +215,12 @@ func (c *TVClient) doOnce(ctx context.Context, method, pathname string, extra ur
 			return nil, err
 		}
 	}
+	if c.limiter != nil && !IsCircuitProbe(ctx) {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return nil, err
+		}
+	}
+	usedAccessToken := c.currentAccessToken()
 	q, tm, token := c.baseQuery(method, pathname, extra)
 	req, err := http.NewRequestWithContext(ctx, method, c.apiBase+pathname, nil)
 	if err != nil {
@@ -220,9 +245,9 @@ func (c *TVClient) doOnce(ctx context.Context, method, pathname string, extra ur
 		return nil, domain.Errorf(domain.CodeDriverError, "二维码等待用户确认")
 	}
 
-	// Token 失效会和 HTTP 400 同时出现，需先尝试刷新。
+	// Token 失效会和 HTTP 400 同时出现，需先尝试刷新（带并发互斥防重复消费滚动 refresh_token）。
 	if !retried && c.tokenInvalid(env) && c.hasRefreshToken() {
-		if err := c.refresh(ctx); err != nil {
+		if err := c.refreshWithPrev(ctx, usedAccessToken); err != nil {
 			return nil, err
 		}
 		return c.doOnce(ctx, method, pathname, extra, out, true)
@@ -335,12 +360,30 @@ func (c *TVClient) tokenInvalid(env errEnvelope) bool {
 		strings.Contains(msg, "token 无效")
 }
 
+func (c *TVClient) currentAccessToken() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.accessToken
+}
+
 // refresh 用 refresh_token 换新 access_token 并写回内存。
 func (c *TVClient) refresh(ctx context.Context) error {
+	return c.refreshWithPrev(ctx, c.currentAccessToken())
+}
+
+// refreshWithPrev 使用 refreshMu 互斥保护，若其他协程已刷新出新 access_token 则直接复用。
+func (c *TVClient) refreshWithPrev(ctx context.Context, prevAccessToken string) error {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
 	c.mu.Lock()
+	curAccess := c.accessToken
 	refreshToken := c.refreshToken
 	deviceID := c.deviceID
 	c.mu.Unlock()
+	if curAccess != "" && prevAccessToken != "" && curAccess != prevAccessToken {
+		return nil
+	}
 	if refreshToken == "" {
 		return domain.Errorf(domain.CodeAuthExpired, "夸克 TV 登录已失效，请重新绑定")
 	}
@@ -435,6 +478,16 @@ func normalizeQuarkTVBindErrorMessage(msg string) string {
 
 // exchangeToken 用 code（首次）或 refresh_token（续期）交换 TV 凭证。
 func (c *TVClient) exchangeToken(ctx context.Context, deviceID, secret string, isRefresh bool) (*tokenResult, error) {
+	if isRefresh && c.cb != nil && !IsCircuitProbe(ctx) {
+		if err := c.cb.Allow(); err != nil {
+			return nil, err
+		}
+	}
+	if c.limiter != nil && !IsCircuitProbe(ctx) {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return nil, err
+		}
+	}
 	_, _, reqID := c.sign(http.MethodPost, "/token")
 	body := map[string]string{
 		"req_id":        reqID,
@@ -475,10 +528,16 @@ func (c *TVClient) exchangeToken(ctx context.Context, deviceID, secret string, i
 	if resp.StatusCode >= http.StatusBadRequest {
 		c.logError(ctx, "夸克 TV 换取凭证失败", http.MethodPost, "/token", resp.StatusCode, data)
 		msg := parseQuarkTVHTTPErrorMessage(data)
+		var reqErr error
 		if msg != "" {
-			return nil, domain.Errorf(domain.CodeDriverError, "%s", msg)
+			reqErr = domain.Errorf(domain.CodeDriverError, "%s", msg)
+		} else {
+			reqErr = domain.Errorf(domain.CodeDriverError, "夸克 TV 换取凭证失败：HTTP %d", resp.StatusCode)
 		}
-		return nil, domain.Errorf(domain.CodeDriverError, "夸克 TV 换取凭证失败：HTTP %d", resp.StatusCode)
+		if c.cb != nil && (IsRateLimitOrBanResponse(resp.StatusCode, data) || IsRateLimitOrBanError(reqErr)) {
+			c.cb.RecordTrip(reqErr, "tv:/token")
+		}
+		return nil, reqErr
 	}
 	var out tokenAuthResp
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -843,75 +902,151 @@ func qualityLabel(res string) string {
 	}
 }
 
-// ListStreamingQualities 调用夸克 TV method=streaming 并按 LitePan 同款优先级返回全部可用档位。
-func (c *TVClient) ListStreamingQualities(ctx context.Context, fid string, pref StreamingPreference) ([]StreamingQuality, *streamingResult, error) {
-	var out streamingResp
-	if err := c.do(ctx, http.MethodGet, "/file", url.Values{
-		"method":     {"streaming"},
-		"group_by":   {"source"},
-		"fid":        {fid},
-		"resolution": {"low,normal,high,super,2k,4k"},
-		"support":    {"dolby_vision"},
-	}, &out); err != nil {
-		return nil, nil, err
+func cloneStreamingResult(list []StreamingQuality, best *streamingResult) ([]StreamingQuality, *streamingResult) {
+	outList := make([]StreamingQuality, len(list))
+	copy(outList, list)
+	var outBest *streamingResult
+	if best != nil {
+		cp := *best
+		if best.Info != nil {
+			infoCp := *best.Info
+			cp.Info = &infoCp
+		}
+		outBest = &cp
 	}
+	return outList, outBest
+}
 
+// ListStreamingQualities 调用夸克 TV method=streaming 并按 LitePan 同款优先级返回全部可用档位，带 3 分钟缓存与 singleflight。
+func (c *TVClient) ListStreamingQualities(ctx context.Context, fid string, pref StreamingPreference) ([]StreamingQuality, *streamingResult, error) {
+	fid = strings.TrimSpace(fid)
 	preferred := domain.NormalizeQuarkTVResolution(pref.PreferredResolution)
-	type scored struct {
-		q     StreamingQuality
-		score int
-	}
-	var candidates []scored
-	for _, info := range out.Data.VideoInfo {
-		if strings.TrimSpace(info.URL) == "" || info.Accessable == 0 {
-			continue
+	cacheKey := fmt.Sprintf("%s|%s|%t", fid, preferred, pref.AllowDolby)
+
+	now := time.Now()
+	c.streamMu.Lock()
+	if c.streamCache != nil {
+		if entry, ok := c.streamCache[cacheKey]; ok && now.Before(entry.expiresAt) {
+			list, best := cloneStreamingResult(entry.list, entry.best)
+			c.streamMu.Unlock()
+			return list, best, nil
 		}
-		score, ok := streamingScore(info, preferred, pref.AllowDolby)
-		if !ok {
-			continue
-		}
-		candidates = append(candidates, scored{
-			q: StreamingQuality{
-				Resolution: strings.ToLower(strings.TrimSpace(info.Resolution)),
-				Label:      qualityLabel(info.Resolution),
-				Format:     strings.ToLower(strings.TrimSpace(info.Format)),
-				Width:      info.Width,
-				Height:     info.Height,
-				Size:       info.Size,
-				Duration:   info.Duration,
-				Bitrate:    info.Bitrate,
-				URL:        info.URL,
-			},
-			score: score,
-		})
 	}
-	for i := 0; i < len(candidates); i++ {
-		for j := i + 1; j < len(candidates); j++ {
-			if candidates[j].score > candidates[i].score {
-				candidates[i], candidates[j] = candidates[j], candidates[i]
+	c.streamMu.Unlock()
+
+	type sfRes struct {
+		list []StreamingQuality
+		best *streamingResult
+	}
+	v, err, _ := c.streamSF.Do(cacheKey, func() (any, error) {
+		c.streamMu.Lock()
+		if c.streamCache != nil {
+			if entry, ok := c.streamCache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+				list, best := cloneStreamingResult(entry.list, entry.best)
+				c.streamMu.Unlock()
+				return sfRes{list: list, best: best}, nil
 			}
 		}
-	}
-	list := make([]StreamingQuality, 0, len(candidates))
-	for _, cnd := range candidates {
-		list = append(list, cnd.q)
-	}
-	bestInfo, ok := pickStreamingCandidate(fid, out.Data.VideoInfo, pref)
-	var best *streamingResult
-	if ok {
-		best = &streamingResult{
-			Info: &domain.DownloadInfo{
-				URL:        bestInfo.URL,
-				Mode:       domain.DownloadRedirect,
-				Expiration: downloadTTL,
-			},
-			Format: strings.ToLower(strings.TrimSpace(bestInfo.Format)),
+		c.streamMu.Unlock()
+
+		var out streamingResp
+		if err := c.do(ctx, http.MethodGet, "/file", url.Values{
+			"method":     {"streaming"},
+			"group_by":   {"source"},
+			"fid":        {fid},
+			"resolution": {"low,normal,high,super,2k,4k"},
+			"support":    {"dolby_vision"},
+		}, &out); err != nil {
+			return nil, err
 		}
+
+		type scored struct {
+			q     StreamingQuality
+			score int
+		}
+		var candidates []scored
+		for _, info := range out.Data.VideoInfo {
+			if strings.TrimSpace(info.URL) == "" || info.Accessable == 0 {
+				continue
+			}
+			score, ok := streamingScore(info, preferred, pref.AllowDolby)
+			if !ok {
+				continue
+			}
+			candidates = append(candidates, scored{
+				q: StreamingQuality{
+					Resolution: strings.ToLower(strings.TrimSpace(info.Resolution)),
+					Label:      qualityLabel(info.Resolution),
+					Format:     strings.ToLower(strings.TrimSpace(info.Format)),
+					Width:      info.Width,
+					Height:     info.Height,
+					Size:       info.Size,
+					Duration:   info.Duration,
+					Bitrate:    info.Bitrate,
+					URL:        info.URL,
+				},
+				score: score,
+			})
+		}
+		for i := 0; i < len(candidates); i++ {
+			for j := i + 1; j < len(candidates); j++ {
+				if candidates[j].score > candidates[i].score {
+					candidates[i], candidates[j] = candidates[j], candidates[i]
+				}
+			}
+		}
+		list := make([]StreamingQuality, 0, len(candidates))
+		for _, cnd := range candidates {
+			list = append(list, cnd.q)
+		}
+		bestInfo, ok := pickStreamingCandidate(fid, out.Data.VideoInfo, pref)
+		var best *streamingResult
+		if ok {
+			best = &streamingResult{
+				Info: &domain.DownloadInfo{
+					URL:        bestInfo.URL,
+					Mode:       domain.DownloadRedirect,
+					Expiration: downloadTTL,
+				},
+				Format: strings.ToLower(strings.TrimSpace(bestInfo.Format)),
+			}
+		}
+
+		if len(list) > 0 {
+			storeList, storeBest := cloneStreamingResult(list, best)
+			c.streamMu.Lock()
+			if c.streamCache == nil {
+				c.streamCache = make(map[string]cachedStreamingQualities)
+			}
+			if len(c.streamCache) > 512 {
+				expireNow := time.Now()
+				for k, e := range c.streamCache {
+					if !expireNow.Before(e.expiresAt) {
+						delete(c.streamCache, k)
+					}
+				}
+				if len(c.streamCache) > 512 {
+					c.streamCache = make(map[string]cachedStreamingQualities)
+				}
+			}
+			c.streamCache[cacheKey] = cachedStreamingQualities{
+				list:      storeList,
+				best:      storeBest,
+				expiresAt: time.Now().Add(streamingCacheTTL),
+			}
+			c.streamMu.Unlock()
+		}
+		return sfRes{list: list, best: best}, nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
+	res := v.(sfRes)
+	list, best := cloneStreamingResult(res.list, res.best)
 	return list, best, nil
 }
 
-// ResolveOriginalDownload 获取夸克 TV 免 Cookie 原画直链，并在内存中缓存 30 分钟。
+// ResolveOriginalDownload 获取夸克 TV 免 Cookie 原画直链，并在内存中缓存 30 分钟（带 singleflight）。
 func (c *TVClient) ResolveOriginalDownload(ctx context.Context, fid string) (*domain.DownloadInfo, error) {
 	fid = strings.TrimSpace(fid)
 	if fid == "" {
@@ -929,54 +1064,71 @@ func (c *TVClient) ResolveOriginalDownload(ctx context.Context, fid string) (*do
 	}
 	c.origMu.Unlock()
 
-	var out struct {
-		Data struct {
-			DownloadURL string `json:"download_url"`
-			FileName    string `json:"file_name"`
-			Size        int64  `json:"size"`
-		} `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/file", url.Values{
-		"method": {"download"},
-		"fid":    {fid},
-	}, &out); err != nil {
-		return nil, err
-	}
-
-	dlURL := strings.TrimSpace(out.Data.DownloadURL)
-	if dlURL == "" {
-		return nil, domain.Errorf(domain.CodeDriverError, "夸克 TV 未返回原画下载链接")
-	}
-
-	info := &domain.DownloadInfo{
-		URL:        dlURL,
-		Mode:       domain.DownloadRedirect,
-		Expiration: originalDownloadTTL,
-		Size:       out.Data.Size,
-		FileName:   strings.TrimSpace(out.Data.FileName),
-	}
-	if c.log != nil {
-		c.log.Debug("夸克 TV 原画直链解析", "fid", fid, "size", info.Size)
-	}
-
-	c.origMu.Lock()
-	if c.origCache == nil {
-		c.origCache = make(map[string]cachedOriginalDownload)
-	}
-	if len(c.origCache) > 512 {
-		expireNow := time.Now()
-		for k, v := range c.origCache {
-			if !expireNow.Before(v.expiresAt) {
-				delete(c.origCache, k)
+	v, err, _ := c.origSF.Do(fid, func() (any, error) {
+		c.origMu.Lock()
+		if c.origCache != nil {
+			if entry, ok := c.origCache[fid]; ok && entry.info != nil && time.Now().Before(entry.expiresAt) {
+				copied := *entry.info
+				c.origMu.Unlock()
+				return &copied, nil
 			}
 		}
-	}
-	c.origCache[fid] = cachedOriginalDownload{
-		info:      info,
-		expiresAt: time.Now().Add(originalDownloadTTL),
-	}
-	c.origMu.Unlock()
+		c.origMu.Unlock()
 
-	copied := *info
+		var out struct {
+			Data struct {
+				DownloadURL string `json:"download_url"`
+				FileName    string `json:"file_name"`
+				Size        int64  `json:"size"`
+			} `json:"data"`
+		}
+		if err := c.do(ctx, http.MethodGet, "/file", url.Values{
+			"method": {"download"},
+			"fid":    {fid},
+		}, &out); err != nil {
+			return nil, err
+		}
+
+		dlURL := strings.TrimSpace(out.Data.DownloadURL)
+		if dlURL == "" {
+			return nil, domain.Errorf(domain.CodeDriverError, "夸克 TV 未返回原画下载链接")
+		}
+
+		info := &domain.DownloadInfo{
+			URL:        dlURL,
+			Mode:       domain.DownloadRedirect,
+			Expiration: originalDownloadTTL,
+			Size:       out.Data.Size,
+			FileName:   strings.TrimSpace(out.Data.FileName),
+		}
+		if c.log != nil {
+			c.log.Debug("夸克 TV 原画直链解析", "fid", fid, "size", info.Size)
+		}
+
+		c.origMu.Lock()
+		if c.origCache == nil {
+			c.origCache = make(map[string]cachedOriginalDownload)
+		}
+		if len(c.origCache) > 512 {
+			expireNow := time.Now()
+			for k, v := range c.origCache {
+				if !expireNow.Before(v.expiresAt) {
+					delete(c.origCache, k)
+				}
+			}
+		}
+		c.origCache[fid] = cachedOriginalDownload{
+			info:      info,
+			expiresAt: time.Now().Add(originalDownloadTTL),
+		}
+		c.origMu.Unlock()
+
+		copied := *info
+		return &copied, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	copied := *(v.(*domain.DownloadInfo))
 	return &copied, nil
 }

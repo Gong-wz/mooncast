@@ -425,21 +425,21 @@ func TestQuarkLinkCheckerRateLimitCooldown(t *testing.T) {
 		t.Fatalf("HTTP 403 share ban must NOT trigger global rate-limit cooldown")
 	}
 
-	// 2. 连续 2 次真正 429 后才进入冷却，冷却期内不发网络请求
+	// 2. v1.7.0 起：单次命中真正 429 即刻进入冷却，冷却期内不再发网络请求
 	st1, _, sz1, _ := checker.CheckOneWithMeta(context.Background(), "https://pan.quark.cn/s/rate429a", "")
 	st2, _, sz2, _ := checker.CheckOneWithMeta(context.Background(), "https://pan.quark.cn/s/rate429b", "")
 	if st1 != checkStateUncertain || sz1 != 0 || st2 != checkStateUncertain || sz2 != 0 {
 		t.Fatalf("expected uncertain on 429, got st1=%s st2=%s", st1, st2)
 	}
-	if netCalls.Load() != 2 {
-		t.Fatalf("expected 2 network calls before cooldown triggers, got %d", netCalls.Load())
+	if netCalls.Load() != 1 {
+		t.Fatalf("expected immediate cooldown after 1 network call, got %d", netCalls.Load())
 	}
 
 	st3, reason3, sz3, _ := checker.CheckOneWithMeta(context.Background(), "https://pan.quark.cn/s/rate429c", "")
 	if st3 != checkStateUncertain || sz3 != 0 || reason3 == "" {
 		t.Fatalf("expected uncertain during cooldown, got state=%s reason=%q size=%d", st3, reason3, sz3)
 	}
-	if netCalls.Load() != 2 {
+	if netCalls.Load() != 1 {
 		t.Fatalf("expected 0 extra network calls during rateLimitUntil cooldown, total=%d", netCalls.Load())
 	}
 }

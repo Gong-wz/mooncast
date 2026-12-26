@@ -1649,6 +1649,17 @@ async fn perform_episode_switch(
                 let (info, next_sid) = match switch_res {
                     Some(Ok(ok)) => ok,
                     fallback_reason => {
+                        if let Some(Err(err)) = &fallback_reason {
+                            let low = err.to_lowercase();
+                            let session_missing = low.contains("404")
+                                || low.contains("not_found")
+                                || low.contains("不存在")
+                                || low.contains("已过期")
+                                || low.contains("已销毁");
+                            if !session_missing {
+                                return Err(err.clone());
+                            }
+                        }
                         if let Some(surl) =
                             ctx.args.share_url.as_deref().filter(|s| !s.trim().is_empty())
                         {

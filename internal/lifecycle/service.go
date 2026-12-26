@@ -86,6 +86,8 @@ type Service struct {
 	orphanMu          sync.Mutex
 	lastOrphanSweepAt time.Time
 	orphanFirstSeen   map[string]time.Time
+
+	sweepMu sync.Mutex
 }
 
 func NewService(db *database.DB, q *quark.Client, p *quark.PlayService, sc *scraper.Service, log *slog.Logger) *Service {
@@ -672,11 +674,6 @@ func (s *Service) ClosePreviewAsync(ctx context.Context, sessionID string, actor
 		if sess.Status == "active" {
 			_ = s.db.UpdatePreviewStatus(ctx, sessionID, "cached")
 		}
-		go func() {
-			bg, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			s.SweepExpired(bg)
-		}()
 		return nil
 	}
 	if err := s.db.UpdatePreviewStatus(ctx, sessionID, "destroyed"); err != nil {
@@ -719,11 +716,6 @@ func (s *Service) DestroyPreview(ctx context.Context, sessionID string, actorUse
 			if sess.Status == "active" {
 				_ = s.db.UpdatePreviewStatus(ctx, sessionID, "cached")
 			}
-			go func() {
-				bg, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				s.SweepExpired(bg)
-			}()
 			return nil
 		}
 	}
@@ -1095,6 +1087,10 @@ func (s *Service) reconcileOrphanTmpDirs(ctx context.Context, force bool) {
 }
 
 func (s *Service) SweepExpired(ctx context.Context) {
+	if !s.sweepMu.TryLock() {
+		return
+	}
+	defer s.sweepMu.Unlock()
 	if s.quark != nil {
 		if cb := s.quark.CircuitBreaker(); cb != nil && cb.IsOpen() {
 			if cb.ShouldAutoProbe() {
