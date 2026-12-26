@@ -11,6 +11,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.core.widget.NestedScrollView
@@ -83,8 +84,11 @@ fun Activity.showPlayerCard(content: View): Dialog {
         setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         setGravity(Gravity.CENTER)
+        setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
-    dialog.show()
+    if (!isFinishing && !isDestroyed) {
+        dialog.show()
+    }
     // 仅电视端自动将焦点给第一个可聚焦条目（手机端完全不执行，零影响）
     val isTv = (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) ==
         Configuration.UI_MODE_TYPE_TELEVISION

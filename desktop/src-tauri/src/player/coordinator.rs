@@ -2117,9 +2117,7 @@ async fn perform_episode_switch(
             st.current_fid = final_fid;
         }
         st.episode_name = ep.name.clone();
-        if !file_name.trim().is_empty() {
-            st.file_name = file_name;
-        }
+        st.file_name = effective_file_name.clone();
         st.position_sec = 0.0;
         st.active_quality = chosen_quality_id.clone();
         st.qualities = qualities.clone();

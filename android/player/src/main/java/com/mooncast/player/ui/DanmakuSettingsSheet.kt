@@ -10,11 +10,13 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.view.isVisible
 import com.mooncast.player.danmaku.DanmakuCandidate
 import com.mooncast.player.danmaku.DanmakuMatchMeta
@@ -55,6 +57,12 @@ object DanmakuSettingsSheet {
         var activeTab = 0 // 0 = 弹幕设置, 1 = 换弹幕
         var autoSearchedOnce = false
         lateinit var dialog: Dialog
+
+        fun safeDismiss() {
+            if (!activity.isFinishing && !activity.isDestroyed && dialog.isShowing) {
+                runCatching { dialog.dismiss() }
+            }
+        }
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -105,15 +113,6 @@ object DanmakuSettingsSheet {
 
         // Current source banner (compact single/two-line)
         val sourceBanner = TextView(activity).apply {
-            val summary = if (meta != null && meta.count > 0) {
-                val epPart = if (meta.episodeNum > 0) " · 第${meta.episodeNum}集" else ""
-                "当前：${meta.providerLabel.ifBlank { meta.provider }} · ${meta.title}$epPart (${meta.count}条)"
-            } else if (cur.enabled) {
-                emptyReason.ifBlank { "暂未匹配到弹幕，点上方「换弹幕」可手动搜索" }
-            } else {
-                "弹幕已关闭，打开开关即可自动匹配弹幕"
-            }
-            text = summary
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -124,6 +123,17 @@ object DanmakuSettingsSheet {
                 cornerRadius = dp(9).toFloat()
             }
         }
+        fun renderSourceBanner() {
+            sourceBanner.text = if (!cur.enabled) {
+                "弹幕已关闭，打开开关即可自动匹配弹幕"
+            } else if (meta != null && meta.count > 0) {
+                val epPart = if (meta.episodeNum > 0) " · 第${meta.episodeNum}集" else ""
+                "当前：${meta.providerLabel.ifBlank { meta.provider }} · ${meta.title}$epPart (${meta.count}条)"
+            } else {
+                emptyReason.ifBlank { "暂未匹配到弹幕，点上方「换弹幕」可手动搜索" }
+            }
+        }
+        renderSourceBanner()
         root.addView(sourceBanner, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -162,6 +172,7 @@ object DanmakuSettingsSheet {
         toggleBtn.setOnClickListener {
             cur = cur.copy(enabled = !cur.enabled)
             renderToggle()
+            renderSourceBanner()
             onPrefsChanged(cur)
         }
         toggleRow.addView(toggleLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -171,7 +182,9 @@ object DanmakuSettingsSheet {
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
 
-        // Helper: 滑块 + 左右 - / + 微调按钮（紧凑行高适配横屏手机）
+        val sliderSyncCallbacks = mutableListOf<() -> Unit>()
+
+        // Helper: 蓝色平滑进度条（紧凑行高适配横屏手机）
         fun addSliderRow(
             label: String,
             minVal: Float,
@@ -227,6 +240,11 @@ object DanmakuSettingsSheet {
                     sb?.parent?.requestDisallowInterceptTouchEvent(false)
                 }
             })
+            sliderSyncCallbacks += {
+                val v = getVal()
+                seek.progress = ((v - minVal) / step).roundToInt().coerceIn(0, steps)
+                valTv.text = formatVal(v)
+            }
             ctrl.addView(seek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             stylePane.addView(ctrl, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -276,13 +294,25 @@ object DanmakuSettingsSheet {
             }
         )
 
-        // 显示区域（4 档胶囊）
+        // 显示区域（4 档胶囊）+ 恢复默认
+        val areaHeader = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         val areaLbl = TextView(activity).apply {
             text = "显示区域"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(Color.parseColor("#1E293B"))
         }
-        stylePane.addView(areaLbl, LinearLayout.LayoutParams(
+        val btnResetStyle = TextView(activity).apply {
+            text = "恢复默认"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#2563EB"))
+            setPadding(dp(8), dp(2), dp(2), dp(2))
+        }
+        areaHeader.addView(areaLbl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        areaHeader.addView(btnResetStyle)
+        stylePane.addView(areaHeader, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(5) })
@@ -299,6 +329,12 @@ object DanmakuSettingsSheet {
                     cornerRadius = dp(8).toFloat()
                 }
             }
+        }
+        btnResetStyle.setOnClickListener {
+            cur = cur.copy(fontScale = 1.0f, speed = 1.0f, opacity = 0.8f, area = 0.5f)
+            sliderSyncCallbacks.forEach { it() }
+            renderAreas()
+            onPrefsChanged(cur)
         }
         areaOptions.forEachIndexed { idx, (v, label) ->
             val btn = TextView(activity).apply {
@@ -339,6 +375,7 @@ object DanmakuSettingsSheet {
             setText(defaultQuery)
             hint = "输入片名搜弹幕..."
             setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(Color.parseColor("#0F172A"))
             setHintTextColor(Color.parseColor("#94A3B8"))
@@ -381,7 +418,10 @@ object DanmakuSettingsSheet {
                 setOnClickListener {
                     scope.launch {
                         runCatching { onResetAuto() }
-                        dialog.dismiss()
+                            .onSuccess { safeDismiss() }
+                            .onFailure {
+                                Toast.makeText(activity, "恢复自动失败：${it.message ?: "请重试"}", Toast.LENGTH_SHORT).show()
+                            }
                     }
                 }
             }
@@ -441,9 +481,12 @@ object DanmakuSettingsSheet {
                             setOnClickListener {
                                 progress.isVisible = true
                                 scope.launch {
-                                    runCatching { onBindCandidate(cand) }
+                                    val res = runCatching { onBindCandidate(cand) }
                                     progress.isVisible = false
-                                    dialog.dismiss()
+                                    res.onSuccess { safeDismiss() }
+                                        .onFailure {
+                                            Toast.makeText(activity, "切换弹幕失败：${it.message ?: "请重试"}", Toast.LENGTH_SHORT).show()
+                                        }
                                 }
                             }
                         }
@@ -457,6 +500,14 @@ object DanmakuSettingsSheet {
         }
 
         btnSearch.setOnClickListener { runSearch() }
+        editKw.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                runSearch()
+                true
+            } else {
+                false
+            }
+        }
         root.addView(switchPane)
 
         fun renderTabs() {

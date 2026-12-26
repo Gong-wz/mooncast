@@ -226,8 +226,10 @@ abstract class BasePlayerController(
     fun isLocked(): Boolean = locked
 
     fun setDanmakuEnabled(enabled: Boolean) {
-        btnDanmaku?.text = activity.getString(
-            if (enabled) R.string.player_danmaku_on else R.string.player_danmaku_off
+        btnDanmaku?.text = activity.getString(R.string.player_danmaku)
+        btnDanmaku?.setTextColor(
+            if (enabled) android.graphics.Color.parseColor("#38BDF8")
+            else android.graphics.Color.WHITE
         )
     }
 

@@ -817,7 +817,9 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
                 currentQualityKey = chosenQualityKey
                 applyStreamSource(chosenUrl, currentQualityKey, info)
                 loadCurrentStream(startPositionMs)
-                danmakuOverlay?.clearScreen()
+                danmakuOverlay?.setComments(emptyList(), 0f)
+                danmakuMeta = null
+                danmakuEmptyReason = ""
                 danmakuLoadedKey = ""
                 if (danmakuPrefs.enabled) {
                     loadDanmakuForCurrentEpisode(force = false)

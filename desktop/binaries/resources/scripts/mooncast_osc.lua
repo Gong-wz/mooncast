@@ -688,6 +688,8 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
     local sum_txt = "弹幕已关闭"
     if state.dmLoading then
         sum_txt = "正在自动匹配弹幕…"
+    elseif not state.dmPrefs.enabled then
+        sum_txt = "弹幕已关闭"
     elseif type(state.dmMeta) == "table" and (tonumber(state.dmMeta.count) or 0) > 0 then
         local pl = tostring(state.dmMeta.provider_label or state.dmMeta.provider or "")
         local tt = tostring(state.dmMeta.title or "")

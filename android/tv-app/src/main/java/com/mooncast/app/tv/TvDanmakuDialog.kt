@@ -2,7 +2,6 @@ package com.mooncast.app.tv
 
 import android.app.Activity
 import android.app.Dialog
-import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -12,10 +11,12 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.view.isVisible
 import com.mooncast.player.danmaku.DanmakuCandidate
 import com.mooncast.player.danmaku.DanmakuMatchMeta
@@ -30,10 +31,10 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Android TV 专属弹幕设置弹窗（原白色卡片风格 + 双 Tab + 遥控器 D-Pad 进度条调节）：
- * - 顶部双 Tab：[弹幕设置] | [换弹幕]；
- * - 「弹幕设置」页：顶部弹幕显示开关 + 字体/速度/透明度可视化蓝色进度条（左右键步进调节）+ 显示区域 4 档胶囊 + 恢复默认；
- * - 「换弹幕」页：自动按当前片名搜索候选列表，并支持输入关键词搜索与一键恢复自动匹配。
+ * Android TV 专属弹幕设置弹窗（原白色卡片风格 + 双 Tab + 遥控器 D-Pad 纯自绘圆角进度条）：
+ * - 顶部双 Tab：[弹幕设置] | [换弹幕]，焦点态与选中态清晰区分；
+ * - 「弹幕设置」页：顶部弹幕显示开关 + 字体/速度/透明度纯自绘圆角蓝色进度条（零主题依赖，兼容 API 21~36，左右键步进调节）+ 显示区域 4 档胶囊 + 恢复默认；
+ * - 「换弹幕」页：自动按当前片名搜索候选列表，并支持输入关键词回车搜索与一键恢复自动匹配。
  *
  * 注意：TV 端功能未经实机测试，仅完成代码静态审计与编译校验。
  */
@@ -58,6 +59,12 @@ object TvDanmakuDialog {
         var activeTab = 0 // 0 = 弹幕设置, 1 = 换弹幕
         var autoSearchedOnce = false
         lateinit var dialog: Dialog
+
+        fun safeDismiss() {
+            if (!activity.isFinishing && !activity.isDestroyed && dialog.isShowing) {
+                runCatching { dialog.dismiss() }
+            }
+        }
 
         fun makeRowBackground(focused: Boolean): GradientDrawable = GradientDrawable().apply {
             setColor(if (focused) Color.parseColor("#2563EB") else Color.parseColor("#E2E8F0"))
@@ -115,15 +122,7 @@ object TvDanmakuDialog {
         ).apply { bottomMargin = dp(8) })
 
         // Current source banner
-        root.addView(TextView(activity).apply {
-            text = if (meta != null && meta.count > 0) {
-                val epPart = if (meta.episodeNum > 0) " · 第${meta.episodeNum}集" else ""
-                "当前：${meta.providerLabel.ifBlank { meta.provider }} · ${meta.title}$epPart (${meta.count}条)"
-            } else if (cur.enabled) {
-                emptyReason.ifBlank { "暂未匹配到弹幕，可切换至「换弹幕」" }
-            } else {
-                "弹幕已关闭，开启上方开关即可自动匹配弹幕"
-            }
+        val sourceBanner = TextView(activity).apply {
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -133,7 +132,19 @@ object TvDanmakuDialog {
                 setColor(Color.parseColor("#E2E8F0"))
                 cornerRadius = dp(9).toFloat()
             }
-        }, LinearLayout.LayoutParams(
+        }
+        fun renderSourceBanner() {
+            sourceBanner.text = if (!cur.enabled) {
+                "弹幕已关闭，开启上方开关即可自动匹配弹幕"
+            } else if (meta != null && meta.count > 0) {
+                val epPart = if (meta.episodeNum > 0) " · 第${meta.episodeNum}集" else ""
+                "当前：${meta.providerLabel.ifBlank { meta.provider }} · ${meta.title}$epPart (${meta.count}条)"
+            } else {
+                emptyReason.ifBlank { "暂未匹配到弹幕，可切换至「换弹幕」" }
+            }
+        }
+        renderSourceBanner()
+        root.addView(sourceBanner, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
@@ -187,6 +198,7 @@ object TvDanmakuDialog {
         fun flipDanmaku() {
             cur = cur.copy(enabled = !cur.enabled)
             renderToggle(toggleRow.hasFocus())
+            renderSourceBanner()
             onPrefsChanged(cur)
         }
         toggleRow.setOnClickListener { flipDanmaku() }
@@ -207,7 +219,7 @@ object TvDanmakuDialog {
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
 
-        // Visual progress-bar rows controlled by D-Pad Left/Right
+        // Pure weighted rounded progress bars controlled by D-Pad Left/Right (API 21~36 safe)
         val barSyncCallbacks = mutableListOf<() -> Unit>()
 
         fun addProgressRow(
@@ -224,7 +236,7 @@ object TvDanmakuDialog {
                 orientation = LinearLayout.VERTICAL
                 isFocusable = true
                 isFocusableInTouchMode = true
-                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setPadding(dp(12), dp(8), dp(12), dp(9))
                 background = makeRowBackground(false)
             }
             val header = LinearLayout(activity).apply {
@@ -246,23 +258,37 @@ object TvDanmakuDialog {
             header.addView(lblTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             header.addView(valTv)
 
-            val bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-                max = steps
-                progress = ((getVal() - minVal) / step).roundToInt().coerceIn(0, steps)
+            val trackContainer = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                weightSum = steps.toFloat()
             }
+            val fillView = View(activity)
+            val spaceView = View(activity)
+            val fillLp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0f)
+            val spaceLp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, steps.toFloat())
+            trackContainer.addView(fillView, fillLp)
+            trackContainer.addView(spaceView, spaceLp)
 
             fun syncVisual(focused: Boolean) {
                 row.background = makeRowBackground(focused)
                 lblTv.setTextColor(if (focused) Color.WHITE else Color.parseColor("#0F172A"))
                 valTv.setTextColor(if (focused) Color.WHITE else Color.parseColor("#2563EB"))
-                bar.progressTintList = ColorStateList.valueOf(
-                    if (focused) Color.WHITE else Color.parseColor("#2563EB")
-                )
-                bar.progressBackgroundTintList = ColorStateList.valueOf(
-                    if (focused) Color.parseColor("#60A5FA") else Color.parseColor("#CBD5E1")
-                )
+                val radius = dp(3).toFloat()
+                trackContainer.background = GradientDrawable().apply {
+                    setColor(if (focused) Color.parseColor("#60A5FA") else Color.parseColor("#CBD5E1"))
+                    cornerRadius = radius
+                }
+                fillView.background = GradientDrawable().apply {
+                    setColor(if (focused) Color.WHITE else Color.parseColor("#2563EB"))
+                    cornerRadius = radius
+                }
                 val v = getVal()
-                bar.progress = ((v - minVal) / step).roundToInt().coerceIn(0, steps)
+                val prog = ((v - minVal) / step).roundToInt().coerceIn(0, steps)
+                fillLp.weight = prog.toFloat()
+                spaceLp.weight = (steps - prog).toFloat()
+                fillView.layoutParams = fillLp
+                spaceView.layoutParams = spaceLp
+                trackContainer.requestLayout()
                 valTv.text = formatVal(v)
             }
             syncVisual(false)
@@ -294,10 +320,10 @@ object TvDanmakuDialog {
             }
 
             row.addView(header)
-            row.addView(bar, LinearLayout.LayoutParams(
+            row.addView(trackContainer, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(8)
-            ).apply { topMargin = dp(5) })
+                dp(6)
+            ).apply { topMargin = dp(6) })
             stylePane.addView(row, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -362,16 +388,25 @@ object TvDanmakuDialog {
             areaButtons.forEach { (value, btn) ->
                 val selected = abs(cur.area - value) < 0.05f
                 val focused = btn.hasFocus()
-                btn.setTextColor(if (selected || focused) Color.WHITE else Color.parseColor("#334155"))
+                btn.setTextColor(
+                    when {
+                        selected -> Color.WHITE
+                        focused -> Color.parseColor("#1D4ED8")
+                        else -> Color.parseColor("#334155")
+                    }
+                )
                 btn.background = GradientDrawable().apply {
                     setColor(
                         when {
-                            focused -> Color.parseColor("#1D4ED8")
+                            selected && focused -> Color.parseColor("#1D4ED8")
                             selected -> Color.parseColor("#2563EB")
+                            focused -> Color.parseColor("#DBEAFE")
                             else -> Color.parseColor("#E2E8F0")
                         }
                     )
-                    if (focused) setStroke(dp(2), Color.parseColor("#93C5FD"))
+                    if (focused) {
+                        setStroke(dp(2), if (selected) Color.parseColor("#93C5FD") else Color.parseColor("#2563EB"))
+                    }
                     cornerRadius = dp(9).toFloat()
                 }
             }
@@ -444,6 +479,7 @@ object TvDanmakuDialog {
             setText(defaultQuery)
             hint = "输入片名关键词…"
             setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(Color.parseColor("#0F172A"))
             setHintTextColor(Color.parseColor("#94A3B8"))
@@ -502,7 +538,10 @@ object TvDanmakuDialog {
                 setOnClickListener {
                     scope.launch {
                         runCatching { onResetAuto() }
-                        dialog.dismiss()
+                            .onSuccess { safeDismiss() }
+                            .onFailure {
+                                Toast.makeText(activity, "恢复自动失败：${it.message ?: "请重试"}", Toast.LENGTH_SHORT).show()
+                            }
                     }
                 }
             }
@@ -560,9 +599,12 @@ object TvDanmakuDialog {
                             setOnClickListener {
                                 progress.isVisible = true
                                 scope.launch {
-                                    runCatching { onBindCandidate(cand) }
+                                    val res = runCatching { onBindCandidate(cand) }
                                     progress.isVisible = false
-                                    dialog.dismiss()
+                                    res.onSuccess { safeDismiss() }
+                                        .onFailure {
+                                            Toast.makeText(activity, "切换弹幕失败：${it.message ?: "请重试"}", Toast.LENGTH_SHORT).show()
+                                        }
                                 }
                             }
                         }
@@ -577,30 +619,50 @@ object TvDanmakuDialog {
             }
         }
         btnSearch.setOnClickListener { performSearch(etKeyword.text.toString()) }
+        etKeyword.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                performSearch(etKeyword.text.toString())
+                true
+            } else {
+                false
+            }
+        }
+
+        fun renderTabStyles() {
+            fun styleTabBtn(btn: TextView, selected: Boolean) {
+                val focused = btn.hasFocus()
+                btn.setTextColor(
+                    when {
+                        selected -> Color.WHITE
+                        focused -> Color.parseColor("#1D4ED8")
+                        else -> Color.parseColor("#334155")
+                    }
+                )
+                btn.typeface = if (selected || focused) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                btn.background = GradientDrawable().apply {
+                    setColor(
+                        when {
+                            selected && focused -> Color.parseColor("#1D4ED8")
+                            selected -> Color.parseColor("#2563EB")
+                            focused -> Color.parseColor("#DBEAFE")
+                            else -> Color.TRANSPARENT
+                        }
+                    )
+                    if (focused) {
+                        setStroke(dp(2), if (selected) Color.parseColor("#93C5FD") else Color.parseColor("#2563EB"))
+                    }
+                    cornerRadius = dp(8).toFloat()
+                }
+            }
+            styleTabBtn(tabStyleBtn, activeTab == 0)
+            styleTabBtn(tabSwitchBtn, activeTab == 1)
+        }
 
         fun switchTab(tab: Int) {
             activeTab = tab
             stylePane.isVisible = (tab == 0)
             switchPane.isVisible = (tab == 1)
-
-            fun styleTabBtn(btn: TextView, selected: Boolean) {
-                val focused = btn.hasFocus()
-                btn.setTextColor(if (selected || focused) Color.WHITE else Color.parseColor("#334155"))
-                btn.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                btn.background = GradientDrawable().apply {
-                    setColor(
-                        when {
-                            focused -> Color.parseColor("#1D4ED8")
-                            selected -> Color.parseColor("#2563EB")
-                            else -> Color.TRANSPARENT
-                        }
-                    )
-                    if (focused) setStroke(dp(2), Color.parseColor("#93C5FD"))
-                    cornerRadius = dp(8).toFloat()
-                }
-            }
-            styleTabBtn(tabStyleBtn, tab == 0)
-            styleTabBtn(tabSwitchBtn, tab == 1)
+            renderTabStyles()
 
             if (tab == 1 && !autoSearchedOnce && defaultQuery.isNotBlank()) {
                 autoSearchedOnce = true
@@ -608,8 +670,8 @@ object TvDanmakuDialog {
             }
         }
 
-        tabStyleBtn.setOnFocusChangeListener { _, _ -> switchTab(activeTab) }
-        tabSwitchBtn.setOnFocusChangeListener { _, _ -> switchTab(activeTab) }
+        tabStyleBtn.setOnFocusChangeListener { _, _ -> renderTabStyles() }
+        tabSwitchBtn.setOnFocusChangeListener { _, _ -> renderTabStyles() }
         tabStyleBtn.setOnClickListener { switchTab(0) }
         tabSwitchBtn.setOnClickListener { switchTab(1) }
 
