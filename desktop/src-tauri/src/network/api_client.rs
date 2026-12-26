@@ -763,6 +763,7 @@ impl MoonCastApiClient {
         cand: &DanmakuCandidate,
         episode: usize,
         duration_sec: i64,
+        file_name: &str,
         override_origin: Option<&str>,
         override_token: Option<&str>,
     ) -> Result<Value, String> {
@@ -779,6 +780,7 @@ impl MoonCastApiClient {
             "year": cand.year,
             "episode": episode,
             "duration_sec": duration_sec,
+            "file_name": file_name,
         });
         self.request_json("POST", &base, "/api/v1/danmaku/bind", Some(body), override_token)
             .await

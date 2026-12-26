@@ -2,6 +2,7 @@ package com.mooncast.player.ui
 
 import android.app.Activity
 import android.app.Dialog
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -207,23 +208,9 @@ object DanmakuSettingsSheet {
             val seek = SeekBar(activity).apply {
                 max = steps
                 progress = ((getVal() - minVal) / step).roundToInt().coerceIn(0, steps)
-            }
-            fun makeNudge(symbol: String, deltaSteps: Int): TextView = TextView(activity).apply {
-                text = symbol
-                gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setTextColor(Color.parseColor("#0F172A"))
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#E2E8F0"))
-                    cornerRadius = dp(7).toFloat()
-                }
-                setOnClickListener {
-                    val nextProg = (seek.progress + deltaSteps).coerceIn(0, steps)
-                    seek.progress = nextProg
-                    val nv = (minVal + nextProg * step).coerceIn(minVal, maxVal)
-                    valTv.text = formatVal(nv)
-                    applyVal(nv)
-                }
+                progressTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+                thumbTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+                progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#CBD5E1"))
             }
             seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -238,14 +225,7 @@ object DanmakuSettingsSheet {
                     sb?.parent?.requestDisallowInterceptTouchEvent(false)
                 }
             })
-            val btnMinus = makeNudge("-", -1)
-            val btnPlus = makeNudge("+", 1)
-            ctrl.addView(btnMinus, LinearLayout.LayoutParams(dp(28), dp(26)))
-            ctrl.addView(seek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(6)
-                marginEnd = dp(6)
-            })
-            ctrl.addView(btnPlus, LinearLayout.LayoutParams(dp(28), dp(26)))
+            ctrl.addView(seek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             stylePane.addView(ctrl, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT

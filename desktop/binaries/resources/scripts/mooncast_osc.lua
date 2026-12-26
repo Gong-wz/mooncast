@@ -9,7 +9,9 @@ local utils = require("mp.utils")
 local assdraw = require("mp.assdraw")
 
 local overlay = mp.create_osd_overlay("ass-events")
+overlay.z = 10
 local dm_overlay = mp.create_osd_overlay("ass-events")
+dm_overlay.z = -1
 local IS_WIN = (package.config:sub(1, 1) == "\\")
 local UI_FONT = IS_WIN and "Microsoft YaHei UI" or "PingFang SC"
 local ui_scale = 1.0
@@ -63,6 +65,7 @@ local state = {
     dmSearchDone = false,
     dmItems = {},
     dmActive = {},
+    draggingDmSlider = nil,
     dmCursor = 1,
     dmLastPos = -1,
     dmFile = "",
@@ -538,7 +541,7 @@ local function render_danmaku()
 
                 if chosen >= 0 then
                     table.insert(state.dmActive, {
-                        text = ass_escape(txt),
+                        text = esc_ass(txt),
                         mode = mode,
                         bgr = dm_rgb_to_bgr_hex(it[3]),
                         start_t = t,
@@ -637,9 +640,9 @@ end
 
 local function render_danmaku_popover(ass, dock_y, osd_w)
     local pw = S(340)
-    local anchor = state.btnAnchors["dm_cfg"] or state.btnAnchors["danmaku"] or (osd_w - S(230))
+    local anchor = state.btnAnchors["danmaku"] or (osd_w - S(230))
     local px = clamp(anchor - pw / 2, S(14), osd_w - pw - S(14))
-    local ph = (state.dmTab == "switch") and S(320) or S(312)
+    local ph = (state.dmTab == "switch") and S(348) or S(344)
     local py = math.max(S(52), dock_y - ph - S(10))
     ph = math.min(ph, dock_y - py - S(8))
 
@@ -703,56 +706,79 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
 
     local cy = sum_y + S(34)
     if state.dmTab == "style" then
-        local function draw_step_row(id, label, val_str, on_dec, on_inc)
+        -- Top Toggle Switch: 显示弹幕
+        local dm_on = (state.dmPrefs.enabled == true)
+        draw_text(ass, px + S(16), cy + S(14), 4, 12, C.WHITE, "显示弹幕", true)
+        local sw_w, sw_h = S(44), S(22)
+        local sw_x = px + pw - S(16) - sw_w
+        local sw_y = cy + S(3)
+        draw_rect(ass, sw_x, sw_y, sw_w, sw_h, dm_on and C.BLUE or C.PILL_BG, dm_on and "00" or "D8", S(11))
+        local knob_x = dm_on and (sw_x + sw_w - S(11)) or (sw_x + S(11))
+        draw_circle(ass, knob_x, sw_y + sw_h / 2, S(8), C.WHITE, "00")
+        add_hitbox("dm_toggle_enabled", sw_x - S(6), cy, px + pw - S(10), cy + S(28), function()
+            state.dmPrefs.enabled = not (state.dmPrefs.enabled == true)
+            sync_danmaku_timer()
+            dm_emit_prefs_change()
+            render()
+        end)
+        cy = cy + S(32)
+
+        local function draw_slider_row(id, label, val_str, ratio, on_ratio)
+            local hid = "dm_slider_" .. id
             draw_text(ass, px + S(16), cy + S(14), 4, 12, C.SILVER, label, false)
-            local bx1 = px + pw - S(140)
-            local bx2 = px + pw - S(42)
-            local bw = S(28)
-            local bh = S(24)
-            local h1 = is_hovered(bx1, cy + S(2), bx1 + bw, cy + S(2) + bh)
-            draw_rect(ass, bx1, cy + S(2), bw, bh, C.PILL_BG, h1 and "C0" or "E2", S(6))
-            draw_text(ass, bx1 + bw / 2, cy + S(14), 5, 13, C.WHITE, "−", true)
-            add_hitbox("dm_dec_" .. id, bx1, cy + S(2), bx1 + bw, cy + S(2) + bh, on_dec)
-
-            draw_text(ass, (bx1 + bw + bx2) / 2, cy + S(14), 5, 12, C.SKY, val_str, true)
-
-            local h2 = is_hovered(bx2, cy + S(2), bx2 + bw, cy + S(2) + bh)
-            draw_rect(ass, bx2, cy + S(2), bw, bh, C.PILL_BG, h2 and "C0" or "E2", S(6))
-            draw_text(ass, bx2 + bw / 2, cy + S(14), 5, 13, C.WHITE, "+", true)
-            add_hitbox("dm_inc_" .. id, bx2, cy + S(2), bx2 + bw, cy + S(2) + bh, on_inc)
-            cy = cy + S(34)
+            local sx = px + S(82)
+            local sw = pw - S(144)
+            local sy = cy + S(12)
+            local r = clamp(ratio, 0, 1)
+            draw_rect(ass, sx, sy, sw, S(4), C.WHITE, "BF", S(2))
+            if r > 0 then
+                draw_rect(ass, sx, sy, math.max(S(4), sw * r), S(4), C.BLUE, "00", S(2))
+            end
+            local is_drag = (state.draggingDmSlider == hid)
+            draw_circle(ass, sx + sw * r, sy + S(2), is_drag and S(6) or S(5), C.WHITE, "00")
+            draw_text(ass, px + pw - S(16), cy + S(14), 6, 12, C.SKY, val_str, true)
+            add_hitbox(hid, sx - S(6), cy, sx + sw + S(6), cy + S(28), nil, {
+                on_down = function(mx, _)
+                    state.draggingDmSlider = hid
+                    on_ratio(clamp((mx - sx) / sw, 0, 1), false)
+                    render()
+                end,
+                on_move = function(mx, _)
+                    on_ratio(clamp((mx - sx) / sw, 0, 1), false)
+                    render()
+                end,
+                on_up = function(mx, _)
+                    on_ratio(clamp((mx - sx) / sw, 0, 1), true)
+                    render()
+                end,
+            })
+            cy = cy + S(32)
         end
 
-        draw_step_row("font", "字体大小", string.format("%d%%", math.floor((state.dmPrefs.font_scale or 1.0) * 100 + 0.5)),
-            function()
-                state.dmPrefs.font_scale = clamp((state.dmPrefs.font_scale or 1.0) - 0.1, 0.7, 1.5)
-                dm_emit_prefs_change(); render()
-            end,
-            function()
-                state.dmPrefs.font_scale = clamp((state.dmPrefs.font_scale or 1.0) + 0.1, 0.7, 1.5)
-                dm_emit_prefs_change(); render()
+        local cur_font = clamp(tonumber(state.dmPrefs.font_scale) or 1.0, 0.7, 1.5)
+        draw_slider_row("font", "字体大小", string.format("%d%%", math.floor(cur_font * 100 + 0.5)),
+            (cur_font - 0.7) / 0.8,
+            function(r, commit)
+                state.dmPrefs.font_scale = math.floor((0.7 + r * 0.8) * 20 + 0.5) / 20
+                if commit then dm_emit_prefs_change() end
             end
         )
 
-        draw_step_row("speed", "弹幕速度", string.format("%.1fx", state.dmPrefs.speed or 1.0),
-            function()
-                state.dmPrefs.speed = clamp((state.dmPrefs.speed or 1.0) - 0.2, 0.5, 2.0)
-                dm_emit_prefs_change(); render()
-            end,
-            function()
-                state.dmPrefs.speed = clamp((state.dmPrefs.speed or 1.0) + 0.2, 0.5, 2.0)
-                dm_emit_prefs_change(); render()
+        local cur_speed = clamp(tonumber(state.dmPrefs.speed) or 1.0, 0.5, 2.0)
+        draw_slider_row("speed", "弹幕速度", string.format("%.1fx", cur_speed),
+            (cur_speed - 0.5) / 1.5,
+            function(r, commit)
+                state.dmPrefs.speed = math.floor((0.5 + r * 1.5) * 10 + 0.5) / 10
+                if commit then dm_emit_prefs_change() end
             end
         )
 
-        draw_step_row("opacity", "不透明度", string.format("%d%%", math.floor((state.dmPrefs.opacity or 0.8) * 100 + 0.5)),
-            function()
-                state.dmPrefs.opacity = clamp((state.dmPrefs.opacity or 0.8) - 0.1, 0.2, 1.0)
-                dm_emit_prefs_change(); render()
-            end,
-            function()
-                state.dmPrefs.opacity = clamp((state.dmPrefs.opacity or 0.8) + 0.1, 0.2, 1.0)
-                dm_emit_prefs_change(); render()
+        local cur_op = clamp(tonumber(state.dmPrefs.opacity) or 0.8, 0.2, 1.0)
+        draw_slider_row("opacity", "不透明度", string.format("%d%%", math.floor(cur_op * 100 + 0.5)),
+            (cur_op - 0.2) / 0.8,
+            function(r, commit)
+                state.dmPrefs.opacity = math.floor((0.2 + r * 0.8) * 20 + 0.5) / 20
+                if commit then dm_emit_prefs_change() end
             end
         )
 
@@ -777,7 +803,7 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
                 render()
             end)
         end
-        cy = cy + S(36)
+        cy = cy + S(34)
 
         -- Reset default button
         local rx1, rx2 = px + S(14), px + pw - S(14)
@@ -806,6 +832,15 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
             end)
             cy = cy + S(32)
         end
+
+        local sx1, sx2 = px + S(14), px + pw - S(14)
+        local hov_srch = is_hovered(sx1, cy, sx2, cy + S(26))
+        draw_rect(ass, sx1, cy, sx2 - sx1, S(26), C.BLUE, hov_srch and "20" or "38", S(7))
+        draw_text(ass, (sx1 + sx2) / 2, cy + S(13), 5, 11, C.WHITE, "手动输入片名搜索…", true)
+        add_hitbox("dm_open_search", sx1, cy, sx2, cy + S(26), function()
+            mp.commandv("script-message", "mc-action", "open_danmaku_search", "")
+        end)
+        cy = cy + S(32)
 
         if not state.dmSearchDone then
             draw_text(ass, px + pw / 2, cy + S(44), 5, 12, C.MUTED, "正在跨平台检索候选弹幕源…", false)
@@ -1599,10 +1634,7 @@ local function render_inner()
             table.insert(right_btns, { id = "episodes", w = 68, label = string.format("选集(%d)", #state.episodes), active = (state.drawer == "episodes"), fn = function() toggle_drawer("episodes") end })
         end
         table.insert(right_btns, { id = "sub", w = 48, label = "字幕", active = sub_active, fn = function() toggle_drawer("sub") end })
-        table.insert(right_btns, { id = "dm_cfg", w = 36, label = "弹设", active = (state.drawer == "danmaku"), fn = function() toggle_drawer("danmaku") end })
-        table.insert(right_btns, { id = "danmaku", w = 48, label = "弹幕", active = (state.dmPrefs.enabled == true), fn = function()
-            mp.commandv("script-message", "mc-action", "toggle_danmaku", "")
-        end })
+        table.insert(right_btns, { id = "danmaku", w = 48, label = "弹幕", active = (state.dmPrefs.enabled == true) or (state.drawer == "danmaku"), fn = function() toggle_drawer("danmaku") end })
         table.insert(right_btns, { id = "audio", w = 48, label = "音轨", active = (state.drawer == "audio"), fn = function() toggle_drawer("audio") end })
         table.insert(right_btns, { id = "qualities", w = 62, label = q_label, active = (state.drawer == "qualities"), fn = function() toggle_drawer("qualities") end })
         table.insert(right_btns, { id = "speed", w = 48, label = string.format("%.2gx", sp), active = (state.drawer == "speed"), fn = function() toggle_drawer("speed") end })
@@ -1680,7 +1712,7 @@ local function reset_hide_timer()
     state.visible = true
     if state.hideTimer then state.hideTimer:kill() end
     state.hideTimer = mp.add_timeout(3.0, function()
-        if not state.drawer and not state.telemetryOpen and not state.draggingSeek and not state.draggingVol then
+        if not state.drawer and not state.telemetryOpen and not state.draggingSeek and not state.draggingVol and not state.draggingDmSlider then
             state.visible = false
             render()
         end
@@ -1741,10 +1773,10 @@ end)
 mp.add_forced_key_binding("MOUSE_MOVE", "mc-mouse-move", function()
     local mx, my = mp.get_mouse_pos()
     state.hoverX, state.hoverY = mx or -1, my or -1
-    if state.draggingSeek or state.draggingVol then
+    if state.draggingSeek or state.draggingVol or state.draggingDmSlider then
         for i = #state.hitBoxes, 1, -1 do
             local hb = state.hitBoxes[i]
-            if (state.draggingSeek and hb.id == "seek") or (state.draggingVol and hb.id == "vol_slider") then
+            if (state.draggingSeek and hb.id == "seek") or (state.draggingVol and hb.id == "vol_slider") or (state.draggingDmSlider and hb.id == state.draggingDmSlider) then
                 if hb.on_move then hb.on_move(state.hoverX, state.hoverY) end
                 break
             end
@@ -1757,16 +1789,17 @@ mp.add_forced_key_binding("MBTN_LEFT", "mc-mouse-click", function(tbl)
     local ev = tbl and tbl.event or "down"
     local mx, my = mp.get_mouse_pos()
     if ev == "up" then
-        if state.draggingSeek or state.draggingVol then
+        if state.draggingSeek or state.draggingVol or state.draggingDmSlider then
             for i = #state.hitBoxes, 1, -1 do
                 local hb = state.hitBoxes[i]
-                if (state.draggingSeek and hb.id == "seek") or (state.draggingVol and hb.id == "vol_slider") then
+                if (state.draggingSeek and hb.id == "seek") or (state.draggingVol and hb.id == "vol_slider") or (state.draggingDmSlider and hb.id == state.draggingDmSlider) then
                     if hb.on_up then hb.on_up(mx or 0, my or 0) end
                     break
                 end
             end
             state.draggingSeek = false
             state.draggingVol = false
+            state.draggingDmSlider = nil
             reset_hide_timer()
         end
         return

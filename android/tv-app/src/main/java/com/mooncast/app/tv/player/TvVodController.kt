@@ -49,7 +49,6 @@ class TvVodController(
 
     private val btnRefresh: TextView = root.findViewById(R.id.btn_refresh)
     private val btnQuality: TextView = root.findViewById(R.id.btn_quality)
-    private val btnDanmakuCfg: TextView = root.findViewById(R.id.btn_danmaku_cfg)
     private val btnSubtitle: TextView = root.findViewById(R.id.btn_subtitle)
     private val btnAudio: TextView = root.findViewById(R.id.btn_audio)
     private val btnVideo: TextView = root.findViewById(R.id.btn_video)
@@ -73,7 +72,7 @@ class TvVodController(
         listOfNotNull(
             btnKernel, btnDecode, btnSpeed, btnAspect, btnRefresh, btnLoop,
             btnSkipIntro, btnSkipOutro, btnSkipClear,
-            btnQuality, btnDanmaku, btnDanmakuCfg, btnSubtitle, btnAudio, btnVideo, btnEpisode
+            btnQuality, btnDanmaku, btnSubtitle, btnAudio, btnVideo, btnEpisode
         )
     }
 
@@ -303,8 +302,7 @@ class TvVodController(
         btnSkipOutro.setOnClickListener { skipCallbacks?.onSkipOutro() }
         btnSkipClear.setOnClickListener { skipCallbacks?.onClearSkipMarks() }
         btnQuality.setOnClickListener { callbacks?.onQuality() }
-        btnDanmaku?.setOnClickListener { callbacks?.onDanmakuToggle() }
-        btnDanmakuCfg.setOnClickListener { callbacks?.onDanmakuSettings() }
+        btnDanmaku?.setOnClickListener { callbacks?.onDanmakuSettings() }
         btnSubtitle.setOnClickListener { showTracks(TrackKind.TEXT) }
         btnAudio.setOnClickListener { showTracks(TrackKind.AUDIO) }
         btnVideo.setOnClickListener { showTracks(TrackKind.VIDEO) }

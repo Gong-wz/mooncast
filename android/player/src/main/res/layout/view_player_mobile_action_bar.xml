@@ -72,11 +72,6 @@
             android:text="@string/player_danmaku" />
 
         <TextView
-            android:id="@+id/btn_danmaku_cfg"
-            style="@style/ControlActionText"
-            android:text="@string/player_danmaku_cfg" />
-
-        <TextView
             android:id="@+id/btn_subtitle"
             style="@style/ControlActionText"
             android:text="@string/player_subtitle" />

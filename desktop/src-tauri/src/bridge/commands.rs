@@ -730,3 +730,32 @@ pub async fn hud_set_sub_scale(
     ensure_local_shell(&window)?;
     state.coordinator.set_sub_scale(scale).await
 }
+
+#[tauri::command]
+pub async fn hud_search_danmaku(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    kw: String,
+) -> Result<Vec<crate::network::DanmakuCandidate>, String> {
+    ensure_local_shell(&window)?;
+    state.coordinator.search_danmaku(&kw).await
+}
+
+#[tauri::command]
+pub async fn hud_bind_danmaku(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    candidate: crate::network::DanmakuCandidate,
+) -> Result<(), String> {
+    ensure_local_shell(&window)?;
+    state.coordinator.bind_danmaku(candidate).await
+}
+
+#[tauri::command]
+pub async fn hud_unbind_danmaku(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    ensure_local_shell(&window)?;
+    state.coordinator.unbind_danmaku().await
+}

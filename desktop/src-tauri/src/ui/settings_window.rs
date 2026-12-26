@@ -77,3 +77,37 @@ impl SubtitleSearchWindow {
         }
     }
 }
+
+pub struct DanmakuSearchWindow;
+
+impl DanmakuSearchWindow {
+    pub fn open_or_focus(app: &AppHandle) -> Result<(), String> {
+        if let Some(existing) = app.get_webview_window("danmaku-search") {
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            return Ok(());
+        }
+
+        WebviewWindowBuilder::new(
+            app,
+            "danmaku-search",
+            WebviewUrl::App("danmaku-search.html".into()),
+        )
+        .title("月映 · 手动搜索弹幕源")
+        .inner_size(430.0, 540.0)
+        .min_inner_size(360.0, 440.0)
+        .decorations(false)
+        .always_on_top(true)
+        .resizable(true)
+        .center()
+        .build()
+        .map_err(|e| format!("无法打开弹幕搜索窗: {e}"))?;
+        Ok(())
+    }
+
+    pub fn close_if_open(app: &AppHandle) {
+        if let Some(existing) = app.get_webview_window("danmaku-search") {
+            let _ = existing.close();
+        }
+    }
+}

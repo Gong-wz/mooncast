@@ -135,6 +135,9 @@ pub fn run() {
             bridge::hud_load_local_subtitle,
             bridge::hud_set_sub_delay,
             bridge::hud_set_sub_scale,
+            bridge::hud_search_danmaku,
+            bridge::hud_bind_danmaku,
+            bridge::hud_unbind_danmaku,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MoonCast Desktop");

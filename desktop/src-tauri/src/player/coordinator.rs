@@ -22,7 +22,7 @@ use crate::player::mpv_ipc::{MpvEvent, MpvIpcClient};
 use crate::player::mpv_process::{MpvLaunchOptions, MpvProcessManager};
 use crate::player::redirect_resolver::StreamRedirectResolver;
 use crate::room::{RoomSyncManager, RoomSyncOptions};
-use crate::ui::{MainWindowController, SubtitleSearchWindow};
+use crate::ui::{DanmakuSearchWindow, MainWindowController, SubtitleSearchWindow};
 
 const PREWARM_DELAY_SECS: u64 = 3;
 const PREWARM_TTL_SECS: u64 = 180;
@@ -560,6 +560,9 @@ impl PlaybackSessionCoordinator {
                                 "open_subtitle_search" => {
                                     let _ = SubtitleSearchWindow::open_or_focus(&app_ev);
                                 }
+                                "open_danmaku_search" => {
+                                    let _ = DanmakuSearchWindow::open_or_focus(&app_ev);
+                                }
                                 "save_sub_scale" => {
                                     if let Ok(sc) = a1.trim().parse::<f64>() {
                                         let clamped = sc.clamp(0.5, 2.5);
@@ -681,10 +684,10 @@ impl PlaybackSessionCoordinator {
                                         let state_dm = state_ev.clone();
                                         let ctx_dm = switch_ctx_ev.clone();
                                         tokio::spawn(async move {
-                                            let (ep_num, dur_sec) = {
+                                            let (ep_num, dur_sec, file_name) = {
                                                 let st = state_dm.read().await;
                                                 let ep = if st.episodes.len() > 1 { st.current_index + 1 } else { 0 };
-                                                (ep, st.duration_sec.max(0.0) as i64)
+                                                (ep, st.duration_sec.max(0.0) as i64, st.file_name.clone())
                                             };
                                             match api_dm
                                                 .bind_danmaku_raw(
@@ -692,6 +695,7 @@ impl PlaybackSessionCoordinator {
                                                     &cand,
                                                     ep_num,
                                                     dur_sec,
+                                                    &file_name,
                                                     Some(&ctx_dm.args.server_origin),
                                                     ctx_dm.args.auth_token.as_deref(),
                                                 )
@@ -1135,6 +1139,7 @@ impl PlaybackSessionCoordinator {
                 );
             }
             SubtitleSearchWindow::close_if_open(&app_exit);
+            DanmakuSearchWindow::close_if_open(&app_exit);
         });
 
         args.fid = fid;
@@ -1369,6 +1374,102 @@ impl PlaybackSessionCoordinator {
         let _ = self.prefs.update(|p| {
             p.subtitle_scale = clamped;
         });
+        Ok(())
+    }
+
+    pub async fn search_danmaku(&self, kw: &str) -> Result<Vec<DanmakuCandidate>, String> {
+        let (args, state_arc) = {
+            let guard = self.active.lock().await;
+            let Some(sess) = guard.as_ref() else {
+                return Err("当前没有正在播放的视频".to_string());
+            };
+            (sess.args.clone(), sess.state.clone())
+        };
+        let (title_q, ep_count) = {
+            let st = state_arc.read().await;
+            (st.title.clone(), st.episodes.len())
+        };
+        let query = if kw.trim().is_empty() { title_q } else { kw.trim().to_string() };
+        let mtype = if ep_count > 1 { "tv" } else { "" };
+        self.api
+            .search_danmaku(
+                &query,
+                mtype,
+                Some(&args.server_origin),
+                args.auth_token.as_deref(),
+            )
+            .await
+    }
+
+    pub async fn bind_danmaku(&self, cand: DanmakuCandidate) -> Result<(), String> {
+        let (args, ipc, state_arc, dm_prefs_arc) = {
+            let guard = self.active.lock().await;
+            let Some(sess) = guard.as_ref() else {
+                return Err("当前没有正在播放的视频".to_string());
+            };
+            (
+                sess.args.clone(),
+                sess.ipc.clone(),
+                sess.state.clone(),
+                sess.switch_ctx.danmaku_prefs.clone(),
+            )
+        };
+        let (ep_num, dur_sec, file_name) = {
+            let st = state_arc.read().await;
+            let ep = if st.episodes.len() > 1 { st.current_index + 1 } else { 0 };
+            (ep, st.duration_sec.max(0.0) as i64, st.file_name.clone())
+        };
+        let resp = self
+            .api
+            .bind_danmaku_raw(
+                &args.media_key,
+                &cand,
+                ep_num,
+                dur_sec,
+                &file_name,
+                Some(&args.server_origin),
+                args.auth_token.as_deref(),
+            )
+            .await?;
+        push_danmaku_value_to_osc(&ipc, &resp).await;
+        let next_prefs = {
+            let mut dp = dm_prefs_arc.write().await;
+            dp.enabled = true;
+            dp.clone().normalized()
+        };
+        let _ = self
+            .api
+            .save_danmaku_prefs(
+                &next_prefs,
+                Some(&args.server_origin),
+                args.auth_token.as_deref(),
+            )
+            .await;
+        let p_msg = serde_json::json!({
+            "danmakuPrefs": next_prefs,
+            "toast": format!("已切换弹幕: {} · {}", cand.provider_name, cand.title)
+        })
+        .to_string();
+        let _ = ipc.send_script_message("mc-sync", &p_msg).await;
+        Ok(())
+    }
+
+    pub async fn unbind_danmaku(&self) -> Result<(), String> {
+        let (args, ipc, state_arc) = {
+            let guard = self.active.lock().await;
+            let Some(sess) = guard.as_ref() else {
+                return Err("当前没有正在播放的视频".to_string());
+            };
+            (sess.args.clone(), sess.ipc.clone(), sess.state.clone())
+        };
+        self.api
+            .unbind_danmaku(
+                &args.media_key,
+                Some(&args.server_origin),
+                args.auth_token.as_deref(),
+            )
+            .await?;
+        fetch_and_push_danmaku(&self.api, &ipc, &state_arc, &args, true).await;
         Ok(())
     }
 

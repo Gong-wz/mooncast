@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>月映 · 手动搜索弹幕源</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #11151d;
+      --surface: rgba(255, 255, 255, 0.06);
+      --surface-hover: rgba(255, 255, 255, 0.11);
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #f3f6fc;
+      --muted: #94a3b8;
+      --accent: #0a84ff;
+      --accent-hover: #2492ff;
+      --emerald: #34d399;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+      overflow: hidden;
+      user-select: none;
+    }
+    .shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      background: radial-gradient(circle at top right, rgba(10, 132, 255, 0.14), transparent 46%), var(--bg);
+    }
+    .header {
+      height: 40px;
+      padding: 0 12px 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border);
+      background: rgba(17, 21, 29, 0.85);
+      -webkit-app-region: drag;
+    }
+    .title {
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+    }
+    .close-btn {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      -webkit-app-region: no-drag;
+    }
+    .close-btn:hover { background: var(--surface-hover); color: var(--text); }
+    .toolbar {
+      padding: 12px 14px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.02);
+    }
+    .search-row {
+      display: flex;
+      gap: 8px;
+    }
+    input[type="text"] {
+      flex: 1;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: rgba(0, 0, 0, 0.35);
+      color: var(--text);
+      font-size: 13px;
+      outline: none;
+    }
+    input[type="text"]:focus { border-color: var(--accent); }
+    button.btn {
+      height: 34px;
+      padding: 0 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12.5px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s;
+    }
+    button.btn:hover { background: var(--surface-hover); }
+    button.btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+    button.btn.primary:hover { background: var(--accent-hover); }
+    button.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .action-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .status-text {
+      font-size: 11.5px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+    .status-text.ok { color: var(--emerald); }
+    .status-text.err { color: var(--err); }
+    .list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 14px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .item {
+      width: 100%;
+      text-align: left;
+      padding: 9px 11px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .item:hover {
+      background: var(--surface-hover);
+      border-color: rgba(10, 132, 255, 0.45);
+    }
+    .item-name {
+      font-size: 12.5px;
+      font-weight: 500;
+      line-height: 1.35;
+      word-break: break-all;
+    }
+    .item-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .tag {
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.09);
+      color: #cbd5e1;
+      text-transform: uppercase;
+    }
+    .tag.match {
+      background: rgba(10, 132, 255, 0.25);
+      color: #70b5ff;
+    }
+    .empty {
+      padding: 28px 12px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="header" data-tauri-drag-region>
+      <span class="title" data-tauri-drag-region>手动搜索弹幕源</span>
+      <button class="close-btn" id="closeBtn" title="关闭">×</button>
+    </div>
+    <div class="toolbar">
+      <div class="search-row">
+        <input id="kwInput" type="text" placeholder="输入片名、动漫名或别名关键词…" />
+        <button class="btn primary" id="searchBtn">搜索</button>
+      </div>
+      <div class="action-row">
+        <span class="status-text" id="statusText">输入片名即可跨平台检索并绑定弹幕</span>
+        <button class="btn" id="unbindBtn">恢复自动</button>
+      </div>
+    </div>
+    <div class="list" id="listBox">
+      <div class="empty">正在读取当前播放信息…</div>
+    </div>
+  </div>
+  <script>
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const kwInput = document.getElementById('kwInput');
+    const searchBtn = document.getElementById('searchBtn');
+    const unbindBtn = document.getElementById('unbindBtn');
+    const statusText = document.getElementById('statusText');
+    const listBox = document.getElementById('listBox');
+    const closeBtn = document.getElementById('closeBtn');
+
+    function setStatus(msg, cls = '') {
+      statusText.textContent = msg;
+      statusText.className = 'status-text' + (cls ? ' ' + cls : '');
+    }
+
+    function closeSelf() {
+      window.close();
+    }
+    closeBtn.addEventListener('click', closeSelf);
+
+    async function runSearch() {
+      const kw = kwInput.value.trim();
+      if (!kw) {
+        setStatus('请输入片名关键词', 'err');
+        return;
+      }
+      searchBtn.disabled = true;
+      setStatus('正在跨平台搜索候选弹幕源…');
+      listBox.innerHTML = '<div class="empty">检索中，请稍候…</div>';
+      try {
+        const items = await invoke('hud_search_danmaku', { kw });
+        if (!Array.isArray(items) || items.length === 0) {
+          listBox.innerHTML = '<div class="empty">未找到匹配的弹幕源，请尝试更换更简短的片名</div>';
+          setStatus('未搜到结果');
+          return;
+        }
+        setStatus(`共找到 ${items.length} 个候选源，点击即可绑定`);
+        listBox.innerHTML = '';
+        for (const item of items) {
+          const btn = document.createElement('button');
+          btn.className = 'item';
+          const nameEl = document.createElement('div');
+          nameEl.className = 'item-name';
+          nameEl.textContent = item.title || '';
+          const tagsEl = document.createElement('div');
+          tagsEl.className = 'item-tags';
+          const prov = document.createElement('span');
+          prov.className = 'tag match';
+          prov.textContent = item.provider_name || item.provider || '';
+          tagsEl.appendChild(prov);
+          if (item.year && Number(item.year) > 0) {
+            const yr = document.createElement('span');
+            yr.className = 'tag';
+            yr.textContent = String(item.year);
+            tagsEl.appendChild(yr);
+          }
+          if (item.media_type) {
+            const mt = document.createElement('span');
+            mt.className = 'tag';
+            mt.textContent = item.media_type === 'tv' ? '剧集/动漫' : '电影';
+            tagsEl.appendChild(mt);
+          }
+          if (item.channel) {
+            const ch = document.createElement('span');
+            ch.className = 'tag';
+            ch.textContent = item.channel;
+            tagsEl.appendChild(ch);
+          }
+          btn.appendChild(nameEl);
+          btn.appendChild(tagsEl);
+          btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            setStatus(`正在绑定「${item.title}」…`);
+            try {
+              await invoke('hud_bind_danmaku', { candidate: item });
+              setStatus('已切换弹幕源并开启显示', 'ok');
+              setTimeout(closeSelf, 380);
+            } catch (err) {
+              btn.disabled = false;
+              setStatus(`绑定失败: ${err}`, 'err');
+            }
+          });
+          listBox.appendChild(btn);
+        }
+      } catch (err) {
+        listBox.innerHTML = `<div class="empty">搜索失败：${String(err)}</div>`;
+        setStatus(`搜索失败: ${err}`, 'err');
+      } finally {
+        searchBtn.disabled = false;
+      }
+    }
+
+    searchBtn.addEventListener('click', runSearch);
+    kwInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') runSearch();
+      if (e.key === 'Escape') closeSelf();
+    });
+
+    unbindBtn.addEventListener('click', async () => {
+      unbindBtn.disabled = true;
+      setStatus('正在恢复自动匹配…');
+      try {
+        await invoke('hud_unbind_danmaku');
+        setStatus('已恢复全自动匹配', 'ok');
+        setTimeout(closeSelf, 380);
+      } catch (err) {
+        setStatus(`恢复失败: ${err}`, 'err');
+      } finally {
+        unbindBtn.disabled = false;
+      }
+    });
+
+    (async () => {
+      try {
+        const st = await invoke('hud_get_state');
+        if (st && st.title) {
+          kwInput.value = st.title;
+          await runSearch();
+        } else {
+          listBox.innerHTML = '<div class="empty">请输入片名关键词进行搜索</div>';
+        }
+      } catch (err) {
+        listBox.innerHTML = '<div class="empty">请输入片名关键词进行搜索</div>';
+      }
+    })();
+  </script>
+</body>
+</html>
