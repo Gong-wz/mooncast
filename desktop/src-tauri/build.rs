@@ -85,6 +85,9 @@ fn main() {
             "hud_load_local_subtitle",
             "hud_set_sub_delay",
             "hud_set_sub_scale",
+            "hud_search_danmaku",
+            "hud_bind_danmaku",
+            "hud_unbind_danmaku",
         ]),
     );
 

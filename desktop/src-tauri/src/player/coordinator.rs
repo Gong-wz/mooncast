@@ -1575,6 +1575,7 @@ impl PlaybackSessionCoordinator {
 
         let _ = sess.ipc.quit().await;
         SubtitleSearchWindow::close_if_open(&sess.app);
+        DanmakuSearchWindow::close_if_open(&sess.app);
         let sid = sess.stream_id.lock().await.clone();
         self.local_proxy.unregister_stream(&sid);
         let _ = sess.source_302_url;

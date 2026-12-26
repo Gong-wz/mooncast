@@ -6,7 +6,8 @@
     "main",
     "settings",
     "player-hud",
-    "subtitle-search"
+    "subtitle-search",
+    "danmaku-search"
   ],
   "permissions": [
     "core:default",
@@ -52,6 +53,9 @@
     "allow-hud-load-cached-subtitle",
     "allow-hud-load-local-subtitle",
     "allow-hud-set-sub-delay",
-    "allow-hud-set-sub-scale"
+    "allow-hud-set-sub-scale",
+    "allow-hud-search-danmaku",
+    "allow-hud-bind-danmaku",
+    "allow-hud-unbind-danmaku"
   ]
 }

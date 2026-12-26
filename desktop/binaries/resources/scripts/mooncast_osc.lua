@@ -737,21 +737,23 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
             local is_drag = (state.draggingDmSlider == hid)
             draw_circle(ass, sx + sw * r, sy + S(2), is_drag and S(6) or S(5), C.WHITE, "00")
             draw_text(ass, px + pw - S(16), cy + S(14), 6, 12, C.SKY, val_str, true)
-            add_hitbox(hid, sx - S(6), cy, sx + sw + S(6), cy + S(28), nil, {
-                on_down = function(mx, _)
+            add_hitbox(hid, sx - S(6), cy, sx + sw + S(6), cy + S(28),
+                function(mx)
                     state.draggingDmSlider = hid
                     on_ratio(clamp((mx - sx) / sw, 0, 1), false)
                     render()
                 end,
-                on_move = function(mx, _)
-                    on_ratio(clamp((mx - sx) / sw, 0, 1), false)
-                    render()
+                function(mx)
+                    if state.draggingDmSlider == hid then
+                        on_ratio(clamp((mx - sx) / sw, 0, 1), false)
+                        render()
+                    end
                 end,
-                on_up = function(mx, _)
+                function(mx)
                     on_ratio(clamp((mx - sx) / sw, 0, 1), true)
                     render()
-                end,
-            })
+                end
+            )
             cy = cy + S(32)
         end
 
