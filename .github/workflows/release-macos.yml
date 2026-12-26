@@ -112,7 +112,17 @@ jobs:
           rm -rf "${STAGE_DIR}" && mkdir -p "${STAGE_DIR}" "${DMG_DIR}"
           cp -R "${APP_DIR}" "${STAGE_DIR}/MoonCast.app"
           ln -s /Applications "${STAGE_DIR}/Applications"
-          hdiutil create -volname "MoonCast" -srcfolder "${STAGE_DIR}" -ov -format UDZO "${DMG_DIR}/MoonCast_${V}_aarch64.dmg"
+          sync && sleep 2
+          DMG_OUT="${DMG_DIR}/MoonCast_${V}_aarch64.dmg"
+          for attempt in 1 2 3 4 5; do
+            rm -f "${DMG_OUT}"
+            if hdiutil create -volname "MoonCast" -srcfolder "${STAGE_DIR}" -ov -format UDZO "${DMG_OUT}"; then
+              break
+            fi
+            echo "hdiutil create attempt ${attempt} failed (Resource busy), retrying in 5s..."
+            [ "${attempt}" -eq 5 ] && exit 1
+            sleep 5
+          done
 
       - name: Collect macOS DMG
         run: |
