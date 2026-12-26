@@ -1191,10 +1191,14 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
             onSearchCandidates = { kw -> api.searchDanmaku(kw, mType) },
             onBindCandidate = { cand ->
                 val durSec = ((engine?.getDurationMs() ?: 0L) / 1000L).toInt().coerceAtLeast(0)
+                val fileName = playInfo?.fileName?.ifBlank {
+                    episodeList.getOrNull(currentIndex)?.fileName.orEmpty()
+                } ?: episodeList.getOrNull(currentIndex)?.fileName.orEmpty()
                 val res = withContext(Dispatchers.IO) {
                     api.bindDanmaku(
                         mediaKey = danmakuMediaKey(),
                         candidate = cand,
+                        fileName = fileName,
                         episode = if (episodeList.size > 1) currentIndex + 1 else 0,
                         durationSec = durSec
                     )

@@ -5,10 +5,9 @@ import android.app.Dialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -28,10 +27,11 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * 手机端弹幕设置弹窗：
- * - 针对手机横屏滑块易误触手势痛点，每项提供「宽触控 SeekBar + 左右 - / + 微调按钮 + 实时数值」；
- * - 弹窗容器拦截触摸事件，彻底杜绝拖滑块误触亮度/音量/进度手势；
- * - 内置「换弹幕」搜索与「恢复自动」兜底入口。
+ * 手机端弹幕设置弹窗（双 Tab 紧凑布局）：
+ * - 顶部提供 [弹幕设置] / [换弹幕] 双 Tab 切换，避免横屏高度不足导致裁切；
+ * - 不再拦截容器触摸，外层 MaxHeightNestedScrollView 可自由上下滚动；
+ * - 「弹幕设置」页：开关 + 字体/速度/透明度（SeekBar + 左右 -/+ 微调）+ 显示区域 4 档；
+ * - 「换弹幕」页：搜索框 + 自动预搜当前片名 + 候选列表 + 一键恢复自动匹配。
  */
 object DanmakuSettingsSheet {
 
@@ -51,55 +51,87 @@ object DanmakuSettingsSheet {
         fun dp(v: Int): Int = (v * density).roundToInt()
 
         var cur = initialPrefs.normalized()
+        var activeTab = 0 // 0 = 弹幕设置, 1 = 换弹幕
+        var autoSearchedOnce = false
         lateinit var dialog: Dialog
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(16), dp(18), dp(18))
+            setPadding(dp(16), dp(14), dp(16), dp(16))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#F8FAFC"))
                 cornerRadius = dp(18).toFloat()
-            }
-            // 拦截触摸，绝不透传给播放器手势层
-            setOnTouchListener { _, event ->
-                if (event.action == MotionEvent.ACTION_DOWN) parent?.requestDisallowInterceptTouchEvent(true)
-                true
             }
         }
 
         // Title
         val titleTv = TextView(activity).apply {
             text = "弹幕设置"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setTextColor(Color.parseColor("#0F172A"))
             typeface = Typeface.DEFAULT_BOLD
             setPadding(0, 0, dp(36), dp(8))
         }
         root.addView(titleTv)
 
-        // Current source banner
-        val sourceBanner = TextView(activity).apply {
-            val summary = if (meta != null && meta.count > 0) {
-                val epPart = if (meta.episodeNum > 0) " · 第${meta.episodeNum}集" else ""
-                "当前：${meta.providerLabel.ifBlank { meta.provider }} · ${meta.title}$epPart (${meta.count}条)"
-            } else if (cur.enabled) {
-                emptyReason.ifBlank { "暂未匹配到弹幕，可在下方「换弹幕」手动搜索" }
-            } else {
-                "弹幕已关闭，打开开关即可自动匹配弹幕"
-            }
-            text = summary
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(Color.parseColor("#334155"))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+        // 2-Segment Tab Bar: [弹幕设置] | [换弹幕]
+        val tabBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(3), dp(3), dp(3), dp(3))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#E2E8F0"))
                 cornerRadius = dp(10).toFloat()
             }
         }
+        val tabStyleBtn = TextView(activity).apply {
+            text = "弹幕设置"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        val tabSwitchBtn = TextView(activity).apply {
+            text = "换弹幕"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        tabBar.addView(tabStyleBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        tabBar.addView(tabSwitchBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(tabBar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        // Current source banner (compact single/two-line)
+        val sourceBanner = TextView(activity).apply {
+            val summary = if (meta != null && meta.count > 0) {
+                val epPart = if (meta.episodeNum > 0) " · 第${meta.episodeNum}集" else ""
+                "当前：${meta.providerLabel.ifBlank { meta.provider }} · ${meta.title}$epPart (${meta.count}条)"
+            } else if (cur.enabled) {
+                emptyReason.ifBlank { "暂未匹配到弹幕，点上方「换弹幕」可手动搜索" }
+            } else {
+                "弹幕已关闭，打开开关即可自动匹配弹幕"
+            }
+            text = summary
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.parseColor("#334155"))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E2E8F0"))
+                cornerRadius = dp(9).toFloat()
+            }
+        }
         root.addView(sourceBanner, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(12) })
+        ).apply { bottomMargin = dp(10) })
+
+        // ---- Tab 1 Container: 弹幕设置 ----
+        val stylePane = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
 
         // Switch row: 弹幕开关
         val toggleRow = LinearLayout(activity).apply {
@@ -115,14 +147,14 @@ object DanmakuSettingsSheet {
         val toggleBtn = TextView(activity).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             gravity = Gravity.CENTER
-            setPadding(dp(14), dp(6), dp(14), dp(6))
+            setPadding(dp(12), dp(5), dp(12), dp(5))
         }
         fun renderToggle() {
             toggleBtn.text = if (cur.enabled) "已开启（点此关闭）" else "已关闭（点此开启）"
             toggleBtn.setTextColor(if (cur.enabled) Color.WHITE else Color.parseColor("#334155"))
             toggleBtn.background = GradientDrawable().apply {
                 setColor(if (cur.enabled) Color.parseColor("#2563EB") else Color.parseColor("#E2E8F0"))
-                cornerRadius = dp(10).toFloat()
+                cornerRadius = dp(9).toFloat()
             }
         }
         renderToggle()
@@ -133,12 +165,12 @@ object DanmakuSettingsSheet {
         }
         toggleRow.addView(toggleLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         toggleRow.addView(toggleBtn)
-        root.addView(toggleRow, LinearLayout.LayoutParams(
+        stylePane.addView(toggleRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(12) })
+        ).apply { bottomMargin = dp(8) })
 
-        // Helper: 滑块 + 左右 - / + 微调按钮
+        // Helper: 滑块 + 左右 - / + 微调按钮（紧凑行高适配横屏手机）
         fun addSliderRow(
             label: String,
             minVal: Float,
@@ -155,7 +187,7 @@ object DanmakuSettingsSheet {
             }
             val lbl = TextView(activity).apply {
                 text = label
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 setTextColor(Color.parseColor("#1E293B"))
             }
             val valTv = TextView(activity).apply {
@@ -166,7 +198,7 @@ object DanmakuSettingsSheet {
             }
             header.addView(lbl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             header.addView(valTv)
-            root.addView(header)
+            stylePane.addView(header)
 
             val ctrl = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -179,11 +211,11 @@ object DanmakuSettingsSheet {
             fun makeNudge(symbol: String, deltaSteps: Int): TextView = TextView(activity).apply {
                 text = symbol
                 gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 setTextColor(Color.parseColor("#0F172A"))
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor("#E2E8F0"))
-                    cornerRadius = dp(8).toFloat()
+                    cornerRadius = dp(7).toFloat()
                 }
                 setOnClickListener {
                     val nextProg = (seek.progress + deltaSteps).coerceIn(0, steps)
@@ -202,26 +234,27 @@ object DanmakuSettingsSheet {
                 override fun onStartTrackingTouch(sb: SeekBar?) {
                     sb?.parent?.requestDisallowInterceptTouchEvent(true)
                 }
-                override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    sb?.parent?.requestDisallowInterceptTouchEvent(false)
+                }
             })
             val btnMinus = makeNudge("-", -1)
             val btnPlus = makeNudge("+", 1)
-            ctrl.addView(btnMinus, LinearLayout.LayoutParams(dp(34), dp(32)))
+            ctrl.addView(btnMinus, LinearLayout.LayoutParams(dp(28), dp(26)))
             ctrl.addView(seek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = dp(6)
                 marginEnd = dp(6)
             })
-            ctrl.addView(btnPlus, LinearLayout.LayoutParams(dp(34), dp(32)))
-            root.addView(ctrl, LinearLayout.LayoutParams(
+            ctrl.addView(btnPlus, LinearLayout.LayoutParams(dp(28), dp(26)))
+            stylePane.addView(ctrl, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(4)
-                bottomMargin = dp(10)
+                topMargin = dp(2)
+                bottomMargin = dp(7)
             })
         }
 
-        // 1. 字体大小
         addSliderRow(
             label = "字体大小",
             minVal = 0.7f,
@@ -235,7 +268,6 @@ object DanmakuSettingsSheet {
             }
         )
 
-        // 2. 弹幕速度
         addSliderRow(
             label = "弹幕速度",
             minVal = 0.5f,
@@ -249,7 +281,6 @@ object DanmakuSettingsSheet {
             }
         )
 
-        // 3. 不透明度
         addSliderRow(
             label = "不透明度",
             minVal = 0.2f,
@@ -263,16 +294,16 @@ object DanmakuSettingsSheet {
             }
         )
 
-        // 4. 显示区域（4 档胶囊）
+        // 显示区域（4 档胶囊）
         val areaLbl = TextView(activity).apply {
             text = "显示区域"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(Color.parseColor("#1E293B"))
         }
-        root.addView(areaLbl, LinearLayout.LayoutParams(
+        stylePane.addView(areaLbl, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(6) })
+        ).apply { bottomMargin = dp(5) })
 
         val areaOptions = listOf(0.25f to "1/4 屏", 0.5f to "半屏", 0.75f to "3/4 屏", 1.0f to "全屏")
         val areaRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
@@ -283,7 +314,7 @@ object DanmakuSettingsSheet {
                 tv.setTextColor(if (active) Color.WHITE else Color.parseColor("#334155"))
                 tv.background = GradientDrawable().apply {
                     setColor(if (active) Color.parseColor("#2563EB") else Color.parseColor("#E2E8F0"))
-                    cornerRadius = dp(9).toFloat()
+                    cornerRadius = dp(8).toFloat()
                 }
             }
         }
@@ -292,7 +323,7 @@ object DanmakuSettingsSheet {
                 text = label
                 gravity = Gravity.CENTER
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(4), dp(8), dp(4), dp(8))
+                setPadding(dp(4), dp(7), dp(4), dp(7))
                 setOnClickListener {
                     cur = cur.copy(area = v)
                     renderAreas()
@@ -305,22 +336,18 @@ object DanmakuSettingsSheet {
             })
         }
         renderAreas()
-        root.addView(areaRow, LinearLayout.LayoutParams(
+        stylePane.addView(areaRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(14) })
+        ))
 
-        // 5. 换弹幕（手动搜索切换源）
-        val switchTitle = TextView(activity).apply {
-            text = "换弹幕源（手动纠偏）"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(Color.parseColor("#1E293B"))
-            typeface = Typeface.DEFAULT_BOLD
+        root.addView(stylePane)
+
+        // ---- Tab 2 Container: 换弹幕（独立搜索与选源页） ----
+        val switchPane = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            isVisible = false
         }
-        root.addView(switchTitle, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(6) })
 
         val searchRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -333,7 +360,7 @@ object DanmakuSettingsSheet {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(Color.parseColor("#0F172A"))
             setHintTextColor(Color.parseColor("#94A3B8"))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
             background = GradientDrawable().apply {
                 setColor(Color.WHITE)
                 setStroke(dp(1), Color.parseColor("#CBD5E1"))
@@ -356,31 +383,15 @@ object DanmakuSettingsSheet {
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { marginStart = dp(8) })
-        root.addView(searchRow)
-
-        val progress = ProgressBar(activity).apply {
-            isVisible = false
-        }
-        root.addView(progress, LinearLayout.LayoutParams(dp(24), dp(24)).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            topMargin = dp(8)
-        })
-
-        val resultContainer = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        root.addView(resultContainer, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) })
+        switchPane.addView(searchRow)
 
         if (meta?.bound == true) {
             val btnReset = TextView(activity).apply {
-                text = "解除手动绑定，恢复自动匹配"
+                text = "解除手动绑定，恢复全自动匹配"
                 gravity = Gravity.CENTER
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTextColor(Color.parseColor("#475569"))
-                setPadding(dp(10), dp(8), dp(10), dp(8))
+                setPadding(dp(10), dp(7), dp(10), dp(7))
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor("#E2E8F0"))
                     cornerRadius = dp(9).toFloat()
@@ -392,15 +403,32 @@ object DanmakuSettingsSheet {
                     }
                 }
             }
-            root.addView(btnReset, LinearLayout.LayoutParams(
+            switchPane.addView(btnReset, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) })
         }
 
-        btnSearch.setOnClickListener {
+        val progress = ProgressBar(activity).apply {
+            isVisible = false
+        }
+        switchPane.addView(progress, LinearLayout.LayoutParams(dp(24), dp(24)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = dp(8)
+        })
+
+        val resultContainer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        switchPane.addView(resultContainer, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) })
+
+        fun runSearch() {
             val kw = editKw.text?.toString()?.trim().orEmpty()
-            if (kw.isEmpty()) return@setOnClickListener
+            if (kw.isEmpty()) return
+            autoSearchedOnce = true
             progress.isVisible = true
             resultContainer.removeAllViews()
             scope.launch {
@@ -410,17 +438,17 @@ object DanmakuSettingsSheet {
                 resultContainer.removeAllViews()
                 if (list.isEmpty()) {
                     resultContainer.addView(TextView(activity).apply {
-                        text = "未搜到候选弹幕源，请尝试缩短片名"
+                        text = "未搜到候选弹幕源，请尝试缩短片名或去掉季号"
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                         setTextColor(Color.parseColor("#64748B"))
-                        setPadding(dp(4), dp(8), dp(4), dp(8))
+                        setPadding(dp(4), dp(12), dp(4), dp(12))
                     })
                 } else {
-                    list.take(12).forEach { cand ->
+                    list.take(15).forEach { cand ->
                         val itemView = TextView(activity).apply {
                             val yr = if (cand.year > 0) " (${cand.year})" else ""
                             text = "[${cand.providerName}] ${cand.title}$yr"
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                             setTextColor(Color.parseColor("#0F172A"))
                             setPadding(dp(10), dp(9), dp(10), dp(9))
                             background = GradientDrawable().apply {
@@ -445,6 +473,42 @@ object DanmakuSettingsSheet {
                 }
             }
         }
+
+        btnSearch.setOnClickListener { runSearch() }
+        root.addView(switchPane)
+
+        fun renderTabs() {
+            val isStyle = activeTab == 0
+            stylePane.isVisible = isStyle
+            switchPane.isVisible = !isStyle
+
+            tabStyleBtn.setTextColor(if (isStyle) Color.WHITE else Color.parseColor("#334155"))
+            tabStyleBtn.typeface = if (isStyle) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            tabStyleBtn.background = GradientDrawable().apply {
+                setColor(if (isStyle) Color.parseColor("#2563EB") else Color.TRANSPARENT)
+                cornerRadius = dp(8).toFloat()
+            }
+
+            tabSwitchBtn.setTextColor(if (!isStyle) Color.WHITE else Color.parseColor("#334155"))
+            tabSwitchBtn.typeface = if (!isStyle) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            tabSwitchBtn.background = GradientDrawable().apply {
+                setColor(if (!isStyle) Color.parseColor("#2563EB") else Color.TRANSPARENT)
+                cornerRadius = dp(8).toFloat()
+            }
+        }
+
+        tabStyleBtn.setOnClickListener {
+            activeTab = 0
+            renderTabs()
+        }
+        tabSwitchBtn.setOnClickListener {
+            activeTab = 1
+            renderTabs()
+            if (!autoSearchedOnce && defaultQuery.isNotBlank()) {
+                runSearch()
+            }
+        }
+        renderTabs()
 
         dialog = activity.showPlayerCard(root)
     }

@@ -25,15 +25,19 @@ fun Activity.showPlayerCard(content: View): Dialog {
     dialog.setCanceledOnTouchOutside(true)
     val density = resources.displayMetrics.density
     val pad = (20 * density).toInt()
+    val safeBottomExtra = (18 * density).toInt()
     val maxW = min(
         resources.displayMetrics.widthPixels - pad * 2,
         (460 * density).toInt()
     )
-    val maxH = resources.displayMetrics.heightPixels - pad * 2
+    val maxH = (resources.displayMetrics.heightPixels - pad * 2 - safeBottomExtra)
+        .coerceAtLeast((220 * density).toInt())
     val scroll = MaxHeightNestedScrollView(this).apply {
         maxHeightPx = maxH
         isFillViewport = false
         overScrollMode = View.OVER_SCROLL_NEVER
+        isVerticalScrollBarEnabled = true
+        isScrollbarFadingEnabled = false
         addView(
             content,
             ViewGroup.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)

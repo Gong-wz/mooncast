@@ -848,6 +848,7 @@ class MoonCastApiClient(
     fun bindDanmaku(
         mediaKey: String,
         candidate: com.mooncast.player.danmaku.DanmakuCandidate,
+        fileName: String = "",
         season: Int = 0,
         episode: Int = 0,
         durationSec: Int = 0
@@ -857,6 +858,7 @@ class MoonCastApiClient(
             .put("provider", candidate.provider)
             .put("external_id", candidate.externalId)
             .put("title", candidate.title)
+            .put("file_name", fileName)
             .put("media_type", candidate.mediaType)
             .put("year", candidate.year)
             .put("season", season)
