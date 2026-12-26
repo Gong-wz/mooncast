@@ -681,6 +681,8 @@ export const api = {
     year?: number;
     season?: number;
     episode?: number;
+    episode_override?: number;
+    episode_offset?: number;
     duration_sec?: number;
     offset_sec?: number;
   }) =>

@@ -163,8 +163,47 @@ pub struct DanmakuCandidate {
 }
 
 pub fn save_danmaku_json_to_temp(items_json: &str) -> Result<std::path::PathBuf, String> {
-    let dir = std::env::temp_dir().join("mooncast-danmaku");
+    let mut dir = std::env::temp_dir().join("mooncast-danmaku");
+    // Windows 下 mpv 内置 LuaJIT 的 io.open() 使用系统 ANSI/GBK 代码页，若用户名含中文则 UTF-8 路径无法打开；
+    // 优先改用纯 ASCII 可写目录（如 exe 同级或 ProgramData）规避中文用户名 100% 不出弹幕问题。
+    #[cfg(target_os = "windows")]
+    {
+        if !dir.to_string_lossy().is_ascii() {
+            let mut ascii_candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(parent) = exe.parent() {
+                    let p = parent.join("danmaku-tmp");
+                    if p.to_string_lossy().is_ascii() {
+                        ascii_candidates.push(p);
+                    }
+                }
+            }
+            ascii_candidates.push(std::path::PathBuf::from(r"C:\ProgramData\MoonCast\danmaku-tmp"));
+            for cand in ascii_candidates {
+                if std::fs::create_dir_all(&cand).is_ok() {
+                    dir = cand;
+                    break;
+                }
+            }
+        }
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建弹幕缓存目录失败: {e}"))?;
+    // 清理旧临时弹幕文件，防止长期看剧堆积
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(3600))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let Ok(meta) = ent.metadata() {
+                    if meta.modified().map(|m| m < cutoff).unwrap_or(false) {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -744,8 +783,15 @@ impl MoonCastApiClient {
             out.push(DanmakuCandidate {
                 provider: prov.clone(),
                 provider_name: {
+                    let pl = json_str(&item, "provider_label");
                     let pn = json_str(&item, "provider_name");
-                    if pn.is_empty() { prov } else { pn }
+                    if !pl.is_empty() {
+                        pl
+                    } else if !pn.is_empty() {
+                        pn
+                    } else {
+                        prov
+                    }
                 },
                 external_id: ext_id,
                 title,
@@ -762,6 +808,7 @@ impl MoonCastApiClient {
         media_key: &str,
         cand: &DanmakuCandidate,
         episode: usize,
+        episode_override: i32,
         duration_sec: i64,
         file_name: &str,
         override_origin: Option<&str>,
@@ -779,6 +826,7 @@ impl MoonCastApiClient {
             "media_type": cand.media_type,
             "year": cand.year,
             "episode": episode,
+            "episode_override": episode_override,
             "duration_sec": duration_sec,
             "file_name": file_name,
         });

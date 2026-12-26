@@ -149,6 +149,10 @@ func (c *Cache) Get(key string) (*MatchResponse, bool) {
 }
 
 func (c *Cache) Set(key string, resp *MatchResponse) {
+	c.SetWithOptions(key, resp, true, memCacheOKTTL)
+}
+
+func (c *Cache) SetWithOptions(key string, resp *MatchResponse, persistDisk bool, okMemTTL time.Duration) {
 	if c == nil || resp == nil {
 		return
 	}
@@ -158,9 +162,14 @@ func (c *Cache) Set(key string, resp *MatchResponse) {
 		c.putMem(hash, resp, memCacheFailTTL)
 		return
 	}
+	if okMemTTL <= 0 {
+		okMemTTL = memCacheOKTTL
+	}
 	c.markPlaying(hash)
-	c.putMem(hash, resp, memCacheOKTTL)
-	c.writeDisk(hash, resp)
+	c.putMem(hash, resp, okMemTTL)
+	if persistDisk {
+		c.writeDisk(hash, resp)
+	}
 }
 
 func (c *Cache) Delete(key string) {

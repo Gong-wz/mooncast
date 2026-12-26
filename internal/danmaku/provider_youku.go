@@ -51,13 +51,14 @@ func (p *youkuProvider) Search(ctx context.Context, keyword string) ([]AnimeCand
 	var res struct {
 		PageComponentList []struct {
 			CommonData *struct {
-				ShowID          string `json:"showId"`
-				TitleDTO        struct {
+				ShowID       string `json:"showId"`
+				IsYouku      *int   `json:"isYouku"`
+				TitleDTO     struct {
 					DisplayName string `json:"displayName"`
 				} `json:"titleDTO"`
-				Feature     string `json:"feature"`
-				ReleaseYear string `json:"releaseYear"`
-				EpisodeTotal int   `json:"episodeTotal"`
+				Feature      string `json:"feature"`
+				ReleaseYear  string `json:"releaseYear"`
+				EpisodeTotal int    `json:"episodeTotal"`
 			} `json:"commonData"`
 		} `json:"pageComponentList"`
 	}
@@ -70,6 +71,10 @@ func (p *youkuProvider) Search(ctx context.Context, keyword string) ([]AnimeCand
 	for _, comp := range res.PageComponentList {
 		cd := comp.CommonData
 		if cd == nil || strings.TrimSpace(cd.ShowID) == "" {
+			continue
+		}
+		// 过滤优酷站外导流空壳卡（例如爱奇艺独播剧在优酷搜索里会返回 isYouku: 0，videos.json 必为空）
+		if cd.IsYouku != nil && *cd.IsYouku == 0 {
 			continue
 		}
 		if _, dup := seen[cd.ShowID]; dup {

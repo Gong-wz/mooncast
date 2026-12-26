@@ -127,7 +127,7 @@ func (h *Handler) matchDanmaku(w http.ResponseWriter, r *http.Request) {
 		Force:       force,
 	}
 
-	// 若登录用户对该作品有手动绑定，优先沿用同源（切下一集无感锁定）
+	// 若登录用户对该作品有手动绑定，优先沿用同源与集数偏移（切下一集无感锁定）
 	claims := GetClaims(r.Context())
 	if claims != nil && claims.UserID > 0 && mediaKey != "" {
 		if bind, err := h.db.GetDanmakuBinding(r.Context(), claims.UserID, mediaKey); err == nil && bind != nil {
@@ -136,6 +136,7 @@ func (h *Handler) matchDanmaku(w http.ResponseWriter, r *http.Request) {
 			req.BindTitle = bind.Title
 			req.BindYear = bind.Year
 			req.BindOffsetSec = bind.OffsetSec
+			req.BindEpisodeOffset = bind.EpisodeOffset
 		}
 	}
 
@@ -146,6 +147,7 @@ func (h *Handler) matchDanmaku(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.BindProvider != "" {
 		resp.Meta.Bound = true
+		resp.Meta.EpisodeOffset = req.BindEpisodeOffset
 	}
 	writeCompactJSON(w, r, http.StatusOK, resp)
 }
@@ -208,17 +210,19 @@ func (h *Handler) bindDanmaku(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		MediaKey    string  `json:"media_key"`
-		Provider    string  `json:"provider"`
-		ExternalID  string  `json:"external_id"`
-		Title       string  `json:"title"`
-		FileName    string  `json:"file_name"`
-		MediaType   string  `json:"media_type"`
-		Year        int     `json:"year"`
-		Season      int     `json:"season"`
-		Episode     int     `json:"episode"`
-		DurationSec float64 `json:"duration_sec"`
-		OffsetSec   float64 `json:"offset_sec"`
+		MediaKey        string  `json:"media_key"`
+		Provider        string  `json:"provider"`
+		ExternalID      string  `json:"external_id"`
+		Title           string  `json:"title"`
+		FileName        string  `json:"file_name"`
+		MediaType       string  `json:"media_type"`
+		Year            int     `json:"year"`
+		Season          int     `json:"season"`
+		Episode         int     `json:"episode"`
+		EpisodeOverride int     `json:"episode_override"`
+		EpisodeOffset   *int    `json:"episode_offset"`
+		DurationSec     float64 `json:"duration_sec"`
+		OffsetSec       float64 `json:"offset_sec"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "validation", "请求格式无效")
@@ -237,38 +241,68 @@ func (h *Handler) bindDanmaku(w http.ResponseWriter, r *http.Request) {
 		body.OffsetSec = 600
 	}
 
-	if body.MediaKey != "" {
-		_ = h.db.UpsertDanmakuBinding(r.Context(), &database.DanmakuBinding{
-			UserID:     claims.UserID,
-			MediaKey:   body.MediaKey,
-			Provider:   body.Provider,
-			ExternalID: body.ExternalID,
-			Title:      strings.TrimSpace(body.Title),
-			Year:       body.Year,
-			OffsetSec:  body.OffsetSec,
+	computedEpOffset := 0
+	if body.EpisodeOverride > 0 {
+		basePQ := danmaku.ParseMatchQuery(danmaku.MatchRequest{
+			Title:     strings.TrimSpace(body.Title),
+			FileName:  strings.TrimSpace(body.FileName),
+			MediaType: strings.TrimSpace(body.MediaType),
+			Season:    body.Season,
+			Episode:   body.Episode,
 		})
+		if basePQ.Episode > 0 {
+			computedEpOffset = body.EpisodeOverride - basePQ.Episode
+		}
+	} else if body.EpisodeOffset != nil {
+		computedEpOffset = *body.EpisodeOffset
+	}
+	if computedEpOffset < -500 {
+		computedEpOffset = -500
+	} else if computedEpOffset > 500 {
+		computedEpOffset = 500
 	}
 
+	// 先拉取校验所选源是否真实有效，再写入绑定表；防止空壳/坏源写死进数据库劫持自动匹配
 	resp, err := svc.Match(r.Context(), danmaku.MatchRequest{
-		Title:          strings.TrimSpace(body.Title),
-		FileName:       strings.TrimSpace(body.FileName),
-		MediaType:      strings.TrimSpace(body.MediaType),
-		Year:           body.Year,
-		Season:         body.Season,
-		Episode:        body.Episode,
-		DurationSec:    body.DurationSec,
-		MediaKey:       body.MediaKey,
-		BindProvider:   body.Provider,
-		BindExternalID: body.ExternalID,
-		BindTitle:      strings.TrimSpace(body.Title),
-		BindYear:       body.Year,
-		BindOffsetSec:  body.OffsetSec,
+		Title:             strings.TrimSpace(body.Title),
+		FileName:          strings.TrimSpace(body.FileName),
+		MediaType:         strings.TrimSpace(body.MediaType),
+		Year:              body.Year,
+		Season:            body.Season,
+		Episode:           body.Episode,
+		EpisodeOverride:   body.EpisodeOverride,
+		DurationSec:       body.DurationSec,
+		MediaKey:          body.MediaKey,
+		BindProvider:      body.Provider,
+		BindExternalID:    body.ExternalID,
+		BindTitle:         strings.TrimSpace(body.Title),
+		BindYear:          body.Year,
+		BindOffsetSec:     body.OffsetSec,
+		BindEpisodeOffset: computedEpOffset,
 	})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "danmaku_bind_failed", "拉取所选弹幕失败："+err.Error())
 		return
 	}
-	resp.Meta.Bound = body.MediaKey != ""
+
+	if resp.Matched || resp.EmptyKind != "failed" {
+		if body.MediaKey != "" {
+			_ = h.db.UpsertDanmakuBinding(r.Context(), &database.DanmakuBinding{
+				UserID:        claims.UserID,
+				MediaKey:      body.MediaKey,
+				Provider:      body.Provider,
+				ExternalID:    body.ExternalID,
+				Title:         strings.TrimSpace(body.Title),
+				Year:          body.Year,
+				OffsetSec:     body.OffsetSec,
+				EpisodeOffset: computedEpOffset,
+			})
+			resp.Meta.Bound = true
+		}
+		resp.Meta.EpisodeOffset = computedEpOffset
+	} else {
+		resp.Meta.Bound = false
+	}
 	writeCompactJSON(w, r, http.StatusOK, resp)
 }
 

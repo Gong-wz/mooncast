@@ -76,15 +76,24 @@ func (p *tencentProvider) Search(ctx context.Context, keyword string) ([]AnimeCa
 			NormalList struct {
 				ItemList []struct {
 					Doc struct {
-						ID string `json:"id"`
+						ID       string `json:"id"`
+						DataType int    `json:"dataType"`
 					} `json:"doc"`
 					VideoInfo struct {
 						Title        string          `json:"title"`
 						Year         json.RawMessage `json:"year"`
 						TypeName     string          `json:"typeName"`
 						VideoType    int             `json:"videoType"`
+						PlaySites    []struct {
+							ShowName        string `json:"showName"`
+							EnName          string `json:"enName"`
+							EpisodeInfoList []struct {
+								IsOnSite bool `json:"isOnSite"`
+							} `json:"episodeInfoList"`
+						} `json:"playSites"`
 						EpisodeSites []struct {
 							ShowName        string `json:"showName"`
+							EnName          string `json:"enName"`
 							EpisodeInfoList []struct {
 								ID        string `json:"id"`
 								Title     string `json:"title"`
@@ -112,13 +121,27 @@ func (p *tencentProvider) Search(ctx context.Context, keyword string) ([]AnimeCa
 		if title == "" || cid == "" {
 			continue
 		}
+		// 过滤 UGC 解说短视频（dataType == 1）与腾讯全网外链空壳卡（cid 以 sdp 开头，如爱奇艺独播剧占位卡）
+		if it.Doc.DataType != 0 && it.Doc.DataType != 2 {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(cid), "sdp") {
+			continue
+		}
 		mtype := normalizeMediaType(it.VideoInfo.TypeName)
 		year := parseFlexibleInt(it.VideoInfo.Year)
 
 		var eps []EpisodeCandidate
+		hasTencentSite := false
 		for _, site := range it.VideoInfo.EpisodeSites {
-			if site.ShowName != "" && !strings.Contains(site.ShowName, "腾讯") && !strings.Contains(strings.ToLower(site.ShowName), "qq") {
+			isQQ := strings.EqualFold(strings.TrimSpace(site.EnName), "qq") ||
+				strings.Contains(site.ShowName, "腾讯") ||
+				strings.Contains(strings.ToLower(site.ShowName), "qq")
+			if site.ShowName != "" && !isQQ {
 				continue
+			}
+			if isQQ {
+				hasTencentSite = true
 			}
 			for _, ep := range site.EpisodeInfoList {
 				isTrailer := false
@@ -152,6 +175,18 @@ func (p *tencentProvider) Search(ctx context.Context, keyword string) ([]AnimeCa
 			if len(eps) > 0 {
 				break
 			}
+		}
+		if !hasTencentSite {
+			for _, ps := range it.VideoInfo.PlaySites {
+				if strings.EqualFold(strings.TrimSpace(ps.EnName), "qq") || strings.Contains(ps.ShowName, "腾讯") {
+					hasTencentSite = true
+					break
+				}
+			}
+		}
+		// 没有任何腾讯站内播放源的卡片直接过滤，防止把跳转外站的百科空壳放进候选
+		if len(eps) == 0 && !hasTencentSite {
+			continue
 		}
 
 		cand := AnimeCandidate{

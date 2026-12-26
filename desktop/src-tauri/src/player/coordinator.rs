@@ -387,6 +387,13 @@ impl PlaybackSessionCoordinator {
                     let p_msg = serde_json::json!({ "danmakuPrefs": prefs }).to_string();
                     let _ = ipc_dm.send_script_message("mc-sync", &p_msg).await;
                     if prefs.enabled {
+                        // 短等 mpv 解析出视频总时长（最多 1.2s），避免首播 duration_sec=0 跳过服务端防错配门禁
+                        for _ in 0..8 {
+                            if state_dm.read().await.duration_sec > 10.0 {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
                         fetch_and_push_danmaku(&api_dm, &ipc_dm, &state_dm, &ctx_dm.args, false).await;
                     }
                 });
@@ -694,6 +701,7 @@ impl PlaybackSessionCoordinator {
                                                     &ctx_dm.args.media_key,
                                                     &cand,
                                                     ep_num,
+                                                    0,
                                                     dur_sec,
                                                     &file_name,
                                                     Some(&ctx_dm.args.server_origin),
@@ -702,6 +710,14 @@ impl PlaybackSessionCoordinator {
                                                 .await
                                             {
                                                 Ok(resp) => {
+                                                    let matched = resp.get("matched").and_then(|v| v.as_bool()).unwrap_or(false);
+                                                    let empty_kind = resp.get("empty_kind").and_then(|v| v.as_str()).unwrap_or("");
+                                                    if !matched && empty_kind == "failed" {
+                                                        let reason = resp.get("empty_reason").and_then(|v| v.as_str()).unwrap_or("该源暂无可用分集");
+                                                        let msg = serde_json::json!({ "toast": reason }).to_string();
+                                                        let _ = ipc_dm.send_script_message("mc-sync", &msg).await;
+                                                        return;
+                                                    }
                                                     push_danmaku_value_to_osc(&ipc_dm, &resp).await;
                                                     let next_prefs = {
                                                         let mut dp = ctx_dm.danmaku_prefs.write().await;
@@ -731,6 +747,74 @@ impl PlaybackSessionCoordinator {
                                                 }
                                             }
                                         });
+                                    }
+                                }
+                                "set_danmaku_episode" => {
+                                    if let Ok(v) = serde_json::from_str::<Value>(&a1) {
+                                        let ep_ov = v.get("episode_override").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                                        let prov = v.get("provider").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                        let ext_id = v.get("external_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                        let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                        let year = v.get("year").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                                        if ep_ov > 0 && !prov.is_empty() && !ext_id.is_empty() {
+                                            let api_dm = api_ev.clone();
+                                            let ipc_dm = ipc_ev.clone();
+                                            let state_dm = state_ev.clone();
+                                            let ctx_dm = switch_ctx_ev.clone();
+                                            tokio::spawn(async move {
+                                                let (ep_num, dur_sec, file_name, mtype) = {
+                                                    let st = state_dm.read().await;
+                                                    let is_tv = st.episodes.len() > 1;
+                                                    let ep = if is_tv { st.current_index + 1 } else { 0 };
+                                                    (ep, st.duration_sec.max(0.0) as i64, st.file_name.clone(), if is_tv { "tv".to_string() } else { String::new() })
+                                                };
+                                                let cand = DanmakuCandidate {
+                                                    provider: prov.clone(),
+                                                    provider_name: prov,
+                                                    external_id: ext_id,
+                                                    title,
+                                                    media_type: mtype,
+                                                    year,
+                                                    channel: String::new(),
+                                                };
+                                                match api_dm
+                                                    .bind_danmaku_raw(
+                                                        &ctx_dm.args.media_key,
+                                                        &cand,
+                                                        ep_num,
+                                                        ep_ov,
+                                                        dur_sec,
+                                                        &file_name,
+                                                        Some(&ctx_dm.args.server_origin),
+                                                        ctx_dm.args.auth_token.as_deref(),
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(resp) => {
+                                                        let matched = resp.get("matched").and_then(|x| x.as_bool()).unwrap_or(false);
+                                                        if !matched {
+                                                            let reason = resp.get("empty_reason").and_then(|x| x.as_str()).unwrap_or("该集暂无弹幕");
+                                                            let msg = serde_json::json!({ "toast": reason }).to_string();
+                                                            let _ = ipc_dm.send_script_message("mc-sync", &msg).await;
+                                                            return;
+                                                        }
+                                                        push_danmaku_value_to_osc(&ipc_dm, &resp).await;
+                                                        let msg = serde_json::json!({
+                                                            "toast": format!("已校准弹幕至第 {} 集", ep_ov)
+                                                        })
+                                                        .to_string();
+                                                        let _ = ipc_dm.send_script_message("mc-sync", &msg).await;
+                                                    }
+                                                    Err(err) => {
+                                                        let msg = serde_json::json!({
+                                                            "toast": format!("校准集数失败: {err}")
+                                                        })
+                                                        .to_string();
+                                                        let _ = ipc_dm.send_script_message("mc-sync", &msg).await;
+                                                    }
+                                                }
+                                            });
+                                        }
                                     }
                                 }
                                 "unbind_danmaku" => {
@@ -1425,12 +1509,22 @@ impl PlaybackSessionCoordinator {
                 &args.media_key,
                 &cand,
                 ep_num,
+                0,
                 dur_sec,
                 &file_name,
                 Some(&args.server_origin),
                 args.auth_token.as_deref(),
             )
             .await?;
+        let matched = resp.get("matched").and_then(|v| v.as_bool()).unwrap_or(false);
+        let empty_kind = resp.get("empty_kind").and_then(|v| v.as_str()).unwrap_or("");
+        if !matched && empty_kind == "failed" {
+            let reason = resp
+                .get("empty_reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("该源暂无可用分集");
+            return Err(reason.to_string());
+        }
         push_danmaku_value_to_osc(&ipc, &resp).await;
         let next_prefs = {
             let mut dp = dm_prefs_arc.write().await;

@@ -682,6 +682,7 @@ export interface DanmakuMatchMeta {
   cached?: boolean;
   bound?: boolean;
   offset_sec?: number;
+  episode_offset?: number;
   elapsed_ms?: number;
 }
 
@@ -695,7 +696,8 @@ export interface DanmakuMatchResponse {
 
 export interface DanmakuSearchCandidate {
   provider: string;
-  provider_name: string;
+  provider_name?: string;
+  provider_label?: string;
   external_id: string;
   play_url?: string;
   title: string;

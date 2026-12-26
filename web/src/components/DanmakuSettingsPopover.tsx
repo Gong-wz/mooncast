@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Loader2, RefreshCw, RotateCcw, Search, SlidersHorizontal, X } from 'lucide-react';
 import { api } from '../api';
-import type { DanmakuMatchMeta, DanmakuPrefs, DanmakuSearchCandidate } from '../types';
+import type { DanmakuEpisodeCandidate, DanmakuMatchMeta, DanmakuPrefs, DanmakuSearchCandidate } from '../types';
 
 interface DanmakuSettingsPopoverProps {
   prefs: DanmakuPrefs;
@@ -13,6 +13,7 @@ interface DanmakuSettingsPopoverProps {
   authenticated: boolean;
   onChangePrefs: (patch: Partial<DanmakuPrefs>) => void;
   onBindCandidate: (cand: DanmakuSearchCandidate) => Promise<void>;
+  onSelectEpisode?: (episodeNum: number) => Promise<void>;
   onResetAuto: () => Promise<void>;
   onRefresh: () => void;
   onClose: () => void;
@@ -35,6 +36,7 @@ export const DanmakuSettingsPopover: React.FC<DanmakuSettingsPopoverProps> = ({
   authenticated,
   onChangePrefs,
   onBindCandidate,
+  onSelectEpisode,
   onResetAuto,
   onRefresh,
   onClose,
@@ -46,6 +48,47 @@ export const DanmakuSettingsPopover: React.FC<DanmakuSettingsPopoverProps> = ({
   const [candidates, setCandidates] = useState<DanmakuSearchCandidate[]>([]);
   const [bindingId, setBindingId] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState('');
+  const [epPickerOpen, setEpPickerOpen] = useState(false);
+  const [epLoading, setEpLoading] = useState(false);
+  const [epOptions, setEpOptions] = useState<DanmakuEpisodeCandidate[]>([]);
+  const [epBusy, setEpBusy] = useState(false);
+
+  useEffect(() => {
+    setKw(defaultQuery);
+  }, [defaultQuery]);
+
+  const loadEpisodeList = async () => {
+    if (!meta?.provider || !meta?.external_id) return;
+    if (epPickerOpen) {
+      setEpPickerOpen(false);
+      return;
+    }
+    setEpPickerOpen(true);
+    setEpLoading(true);
+    setErrMsg('');
+    try {
+      const res = await api.listDanmakuEpisodes(meta.provider, meta.external_id);
+      setEpOptions(res.items || []);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : '拉取分集列表失败');
+    } finally {
+      setEpLoading(false);
+    }
+  };
+
+  const applyEpisode = async (targetEp: number) => {
+    if (!onSelectEpisode || targetEp <= 0 || epBusy) return;
+    setEpBusy(true);
+    setErrMsg('');
+    try {
+      await onSelectEpisode(targetEp);
+      setEpPickerOpen(false);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : '校准集数失败');
+    } finally {
+      setEpBusy(false);
+    }
+  };
 
   const handleSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -238,6 +281,80 @@ export const DanmakuSettingsPopover: React.FC<DanmakuSettingsPopoverProps> = ({
         </div>
       ) : (
         <div className="space-y-2.5">
+          {meta && meta.provider && meta.external_id && meta.episode_num > 0 && onSelectEpisode && (
+            <div className="rounded-xl bg-white/6 border border-white/10 p-2 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[11px] text-white/85 truncate">
+                  集数校准：
+                  <span className="font-semibold text-[#60A5FA]">第 {meta.episode_num} 集</span>
+                  {meta.episode_offset ? (
+                    <span className="ml-1 text-[10px] text-white/55">
+                      ({meta.episode_offset > 0 ? `+${meta.episode_offset}` : meta.episode_offset})
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={epBusy || meta.episode_num <= 1}
+                    onClick={() => void applyEpisode(meta.episode_num - 1)}
+                    className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[11px] text-white cursor-pointer disabled:opacity-40"
+                  >
+                    -1集
+                  </button>
+                  <button
+                    type="button"
+                    disabled={epBusy}
+                    onClick={() => void loadEpisodeList()}
+                    className="px-2 py-0.5 rounded-md bg-[#0A84FF]/85 hover:bg-[#0A84FF] text-[11px] text-white cursor-pointer disabled:opacity-40"
+                  >
+                    {epPickerOpen ? '收起' : '选集'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={epBusy}
+                    onClick={() => void applyEpisode(meta.episode_num + 1)}
+                    className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[11px] text-white cursor-pointer disabled:opacity-40"
+                  >
+                    +1集
+                  </button>
+                </div>
+              </div>
+              {epPickerOpen && (
+                <div className="max-h-32 overflow-y-auto pt-1 border-t border-white/10">
+                  {epLoading ? (
+                    <div className="py-3 text-center text-[11px] text-white/55">正在加载该源分集…</div>
+                  ) : epOptions.length === 0 ? (
+                    <div className="py-3 text-center text-[11px] text-white/50">暂无可选分集</div>
+                  ) : (
+                    <div className="grid grid-cols-5 gap-1">
+                      {epOptions.map((ep, idx) => {
+                        const num = ep.episode_num > 0 ? ep.episode_num : idx + 1;
+                        const active = num === meta.episode_num;
+                        return (
+                          <button
+                            key={`${ep.episode_id}-${num}`}
+                            type="button"
+                            disabled={epBusy}
+                            onClick={() => void applyEpisode(num)}
+                            title={ep.title || `第${num}集`}
+                            className={`py-1 rounded text-[11px] cursor-pointer transition-colors ${
+                              active
+                                ? 'bg-[#0A84FF] text-white font-semibold'
+                                : 'bg-white/8 hover:bg-white/18 text-white/80'
+                            }`}
+                          >
+                            {num}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           <form onSubmit={handleSearch} className="flex items-center gap-1.5">
             <input
               type="text"
@@ -300,7 +417,7 @@ export const DanmakuSettingsPopover: React.FC<DanmakuSettingsPopoverProps> = ({
                       <div className="text-[12px] text-white font-medium truncate">{c.title}</div>
                       <div className="text-[10px] text-white/55 flex items-center gap-1.5 mt-0.5">
                         <span className="px-1 rounded bg-white/10 text-white/80">
-                          {c.provider_name || c.provider}
+                          {c.provider_label || c.provider_name || c.provider}
                         </span>
                         {c.year > 0 && <span>{c.year}</span>}
                         {c.channel && <span>{c.channel}</span>}

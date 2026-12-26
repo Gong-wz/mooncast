@@ -58,6 +58,7 @@ func (p *iqiyiProvider) Search(ctx context.Context, keyword string) ([]AnimeCand
 				AlbumInfo *struct {
 					Title   string `json:"title"`
 					QipuID  int64  `json:"qipuId"`
+					SiteID  string `json:"siteId"`
 					Channel string `json:"channel"`
 					PageURL string `json:"pageUrl"`
 					Year    *struct {
@@ -81,6 +82,14 @@ func (p *iqiyiProvider) Search(ctx context.Context, keyword string) ([]AnimeCand
 	for _, tmpl := range res.Data.Templates {
 		ai := tmpl.AlbumInfo
 		if ai == nil || strings.TrimSpace(ai.Title) == "" || ai.QipuID <= 0 {
+			continue
+		}
+		// 严格过滤爱奇艺站外跳转空壳卡（siteId != "iqiyi" 或 /common/redirect.html）与沉浸短视频（immersiveShort）
+		if sid := strings.TrimSpace(ai.SiteID); sid != "" && !strings.EqualFold(sid, "iqiyi") {
+			continue
+		}
+		pageURLLower := strings.ToLower(strings.TrimSpace(ai.PageURL))
+		if strings.Contains(pageURLLower, "redirect.html") || strings.Contains(pageURLLower, "immersiveshort") {
 			continue
 		}
 		// 严格过滤爱奇艺片花/短视频频道（实网探针发现第 2-4 条全是 channel="片花,10"）

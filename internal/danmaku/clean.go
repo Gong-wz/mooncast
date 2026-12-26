@@ -21,6 +21,10 @@ var (
 	reSeasonEN        = regexp.MustCompile(`(?i)(?:^|[\s._\-])(?:S|Season[\s._\-]*)0?(\d{1,2})(?:$|[\s._\-E])`)
 	reSeasonEp        = regexp.MustCompile(`(?i)S0?(\d{1,2})[\s._\-]*E0?(\d{1,4})`)
 	reEpisodeOnly     = regexp.MustCompile(`(?i)(?:第\s*0?(\d{1,4})\s*[集话話期回]|(?:^|[\s._\-])(?:EP?|SP)0?(\d{1,4})(?:$|[\s._\-]))`)
+	reVideoExt        = regexp.MustCompile(`(?i)\.(mkv|mp4|avi|ts|m2ts|mov|flv|rmvb|wmv|m4v|webm)$`)
+	rePureNumericEp   = regexp.MustCompile(`^[\[\(（【\s]*0*(\d{1,4})[\]\)）】\s]*$`)
+	reLeadingNumEp    = regexp.MustCompile(`^[\[\(（【\s]*0*(\d{1,4})(?:[\]\)）】\s._\-]+|$)`)
+	reTrailingSepEp   = regexp.MustCompile(`(?:[\s._\-]+|[\[\(（【])0*(\d{1,4})[\]\)）】\s]*$`)
 	reTrailingNum     = regexp.MustCompile(`\s+([2-9])$`)
 	reSpecialBrackets = regexp.MustCompile(`[\(\[（【][^)\]）】]{1,40}[\)\]）】]`)
 	reNoiseTokens     = regexp.MustCompile(`(?i)\b(2160p|1080p|720p|4k|8k|hdr10\+?|hdr|dv|dolby|vision|web[-.]?dl|webrip|bluray|blu-ray|remux|hq|60fps|120fps|hevc|h\.?265|h\.?264|x265|x264|aac|ddp[\d.]*|atmos|dts|truehd|flac|mp4|mkv|avi|ts|國粵雙語|国粤双语|国语|粤语|中字|双字|简繁|特效字幕|内封|修复版|导演剪辑版|加长版|未删减版|完整版|高清|超清|蓝光|原盘|全集|完结|更新至\d+集?)\b`)
@@ -29,7 +33,7 @@ var (
 
 // junkKeywords 用于第一重防错配硬门禁：一票否决片花、预告、解说、花絮等非正片。
 var junkKeywords = []string{
-	"片花", "预告", "先导片", "花絮", "幕后", "彩蛋", "解说", "速看",
+	"片花", "预告", "先导片", "花絮", "幕后", "彩蛋", "解说", "解读", "剧情揭秘", "幕后揭秘", "速看",
 	"剪辑", "精彩看点", "看点", "纯享", "reaction", "抢先看", "特辑",
 	"mv", "ost", "主题曲", "片头曲", "片尾曲", "发布会", "首映礼",
 	"采访", "专访", "宣发", "定档", "超前点映预告", "终极预告",
@@ -74,7 +78,7 @@ func ParseMatchQuery(req MatchRequest) ParsedQuery {
 		pq.Year = extractYear(rawFile)
 	}
 
-	// 2. 提取季号与集号：文件名显式包含 SxxEyy / 第N集 / EPxx 时优先于列表序号（避免如第175~206集目录里 P32 被 req.Episode=32 覆盖）
+	// 2. 提取季号与集号：文件名显式包含 SxxEyy / 第N集 / EPxx / 纯数字文件名(如 20.mkv) 时优先于列表序号
 	if rawFile != "" {
 		if m := reSeasonEp.FindStringSubmatch(rawFile); len(m) >= 3 {
 			if pq.Season <= 0 {
@@ -85,7 +89,7 @@ func ParseMatchQuery(req MatchRequest) ParsedQuery {
 			if e, err := strconv.Atoi(m[2]); err == nil && e > 0 {
 				pq.Episode = e
 			}
-		} else if e := extractEpisodeNumber(rawFile); e > 0 {
+		} else if e := extractEpisodeFromFileName(rawFile, pq.MediaType); e > 0 {
 			pq.Episode = e
 		}
 	}
@@ -99,6 +103,16 @@ func ParseMatchQuery(req MatchRequest) ParsedQuery {
 	if pq.Episode <= 0 {
 		if e := extractEpisodeNumber(rawTitle); e > 0 {
 			pq.Episode = e
+		}
+	}
+	// 手动集数校准或跨集偏移覆盖
+	if req.EpisodeOverride > 0 {
+		pq.Episode = req.EpisodeOverride
+	} else if req.BindEpisodeOffset != 0 && pq.Episode > 0 {
+		if adj := pq.Episode + req.BindEpisodeOffset; adj > 0 {
+			pq.Episode = adj
+		} else {
+			pq.Episode = 1
 		}
 	}
 
@@ -214,6 +228,79 @@ func extractEpisodeNumber(s string) int {
 				if n, err := strconv.Atoi(g); err == nil && n > 0 {
 					return n
 				}
+			}
+		}
+	}
+	return 0
+}
+
+func isPlausibleEpisodeNum(n int) bool {
+	if n <= 0 || n > 1999 {
+		return false
+	}
+	// 排除年份与常见视频分辨率
+	if n >= 1930 && n <= 2039 {
+		return false
+	}
+	switch n {
+	case 360, 480, 540, 720, 1080, 1440, 2160:
+		return false
+	}
+	return true
+}
+
+// extractEpisodeFromFileName 从网盘文件名中高精度提取真实集号：
+// 1) 优先显式格式 SxxEyy / 第N集 / EPxx / Eyy；
+// 2) 纯数字文件名（如 20.mkv / 020.mp4 / [20].mkv）；
+// 3) 剥离技术噪音后的纯数字开头（如 20.2160p.WEB-DL.mkv / 020 4K HDR.mp4）；
+// 4) 非电影场景下的「片名 + 分隔符 + 独立尾随集号」（如 云初令 - 20.mkv / 云初令.20.4K.mp4），绝不误判电影续集号（如 流浪地球2.mkv）。
+func extractEpisodeFromFileName(fileName, mediaType string) int {
+	if e := extractEpisodeNumber(fileName); e > 0 {
+		return e
+	}
+	base := strings.TrimSpace(fileName)
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	stem := strings.TrimSpace(reVideoExt.ReplaceAllString(base, ""))
+	if stem == "" {
+		return 0
+	}
+	// 场景 A：纯数字文件名（如 20.mkv / 020.mp4 / [20].mkv）
+	if m := rePureNumericEp.FindStringSubmatch(stem); len(m) >= 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && isPlausibleEpisodeNum(n) {
+			return n
+		}
+	}
+	// 剥离年份与常见视频编码/分辨率噪音后再尝试提取
+	cleaned := reNoiseTokens.ReplaceAllString(stem, " ")
+	cleaned = reYearInText.ReplaceAllString(cleaned, " ")
+	cleaned = strings.TrimSpace(reMultiSpace.ReplaceAllString(cleaned, " "))
+	cleaned = strings.TrimRight(cleaned, " ._-\t")
+	if cleaned == "" {
+		return 0
+	}
+	if m := rePureNumericEp.FindStringSubmatch(cleaned); len(m) >= 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && isPlausibleEpisodeNum(n) {
+			return n
+		}
+	}
+	// 场景 B：数字开头 + 技术标签（如 20.4K.HDR.mkv / 020_H265.mp4）
+	if mediaType != "movie" {
+		if m := reLeadingNumEp.FindStringSubmatch(stem); len(m) >= 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil && isPlausibleEpisodeNum(n) {
+				rest := strings.TrimSpace(stem[len(m[0]):])
+				restClean := strings.TrimSpace(reNoiseTokens.ReplaceAllString(reYearInText.ReplaceAllString(rest, " "), " "))
+				restClean = strings.Trim(restClean, " ._-\t[]()（）【】")
+				if restClean == "" {
+					return n
+				}
+			}
+		}
+		// 场景 C：非电影「片名 + 分隔符 + 独立尾随数字」（如 云初令 - 20.mkv / 云初令 20 4K.mp4）
+		if m := reTrailingSepEp.FindStringSubmatch(cleaned); len(m) >= 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil && isPlausibleEpisodeNum(n) {
+				return n
 			}
 		}
 	}

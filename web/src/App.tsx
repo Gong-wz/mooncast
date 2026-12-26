@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
 import { CheckCircle2, AlertCircle, Sparkles, Play, Loader2, X, Users, Copy, Trash2, Tv, ShieldCheck, KeyRound, Search } from 'lucide-react';
 import { api, formatBytes, setUnauthorizedHandler } from './api';
@@ -307,13 +307,13 @@ export function App() {
     setTheater(input);
   };
 
-  const notify = (msg: string, tone: 'info' | 'error' = 'info') => {
+  const notify = useCallback((msg: string, tone: 'info' | 'error' = 'info') => {
     const id = Date.now();
     setToast({ id, msg, tone });
     window.setTimeout(() => {
       setToast((curr) => (curr?.id === id ? null : curr));
     }, 2600);
-  };
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);

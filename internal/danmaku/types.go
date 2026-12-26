@@ -71,11 +71,13 @@ type MatchRequest struct {
 	MediaKey    string  `json:"media_key"`
 	Force       bool    `json:"force"`
 	// 可选手动绑定覆盖（用户手选源跨集沿用）
-	BindProvider   string  `json:"bind_provider,omitempty"`
-	BindExternalID string  `json:"bind_external_id,omitempty"`
-	BindTitle      string  `json:"bind_title,omitempty"`
-	BindYear       int     `json:"bind_year,omitempty"`
-	BindOffsetSec  float64 `json:"bind_offset_sec,omitempty"`
+	BindProvider      string  `json:"bind_provider,omitempty"`
+	BindExternalID    string  `json:"bind_external_id,omitempty"`
+	BindTitle         string  `json:"bind_title,omitempty"`
+	BindYear          int     `json:"bind_year,omitempty"`
+	BindOffsetSec     float64 `json:"bind_offset_sec,omitempty"`
+	BindEpisodeOffset int     `json:"bind_episode_offset,omitempty"`
+	EpisodeOverride   int     `json:"episode_override,omitempty"`
 }
 
 // AnimeCandidate 表示某个平台搜索到的作品候选。
@@ -132,6 +134,7 @@ type MatchMeta struct {
 	Cached        bool    `json:"cached"`
 	Bound         bool    `json:"bound,omitempty"`
 	OffsetSec     float64 `json:"offset_sec"`
+	EpisodeOffset int     `json:"episode_offset,omitempty"`
 	ElapsedMs     int64   `json:"elapsed_ms,omitempty"`
 }
 

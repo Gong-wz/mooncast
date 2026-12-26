@@ -1,8 +1,12 @@
 package danmaku
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseMatchQueryAndAntiMismatch(t *testing.T) {
@@ -177,5 +181,106 @@ func TestCacheDiskAndMem(t *testing.T) {
 	got2, ok2 := c.Get("k1")
 	if !ok2 || !got2.Matched || len(got2.Items) != 1 || got2.Items[0].Text != "高能" {
 		t.Fatalf("disk cache hit mismatch: ok=%v got=%+v", ok2, got2)
+	}
+}
+
+func TestParseEpisodePureNumericFileNamesAndOffsets(t *testing.T) {
+	cases := []struct {
+		name string
+		req  MatchRequest
+		want int
+	}{
+		{
+			name: "pure numeric mkv overrides P1 list index",
+			req:  MatchRequest{Title: "云初令", FileName: "20.mkv", MediaType: "tv", Episode: 1},
+			want: 20,
+		},
+		{
+			name: "leading zero with 4K tag",
+			req:  MatchRequest{Title: "云初令", FileName: "020.2160p.WEB-DL.H265.mp4", MediaType: "tv", Episode: 1},
+			want: 20,
+		},
+		{
+			name: "bracketed numeric filename",
+			req:  MatchRequest{Title: "云初令", FileName: "[24].mkv", MediaType: "tv", Episode: 5},
+			want: 24,
+		},
+		{
+			name: "title separator trailing episode number",
+			req:  MatchRequest{Title: "云初令", FileName: "云初令 - 20.4K.mkv", MediaType: "tv", Episode: 1},
+			want: 20,
+		},
+		{
+			name: "movie sequel number must NOT be misread as episode",
+			req:  MatchRequest{Title: "流浪地球2", FileName: "流浪地球2.2023.2160p.mkv", MediaType: "movie", Episode: 0},
+			want: 0,
+		},
+		{
+			name: "year filename must NOT be misread as episode",
+			req:  MatchRequest{Title: "某片", FileName: "2026.mkv", MediaType: "tv", Episode: 3},
+			want: 3,
+		},
+		{
+			name: "episode_override wins over auto parse",
+			req:  MatchRequest{Title: "云初令", FileName: "part1.mkv", MediaType: "tv", Episode: 1, EpisodeOverride: 20},
+			want: 20,
+		},
+		{
+			name: "bind_episode_offset shifts consecutive episodes",
+			req:  MatchRequest{Title: "云初令", FileName: "part2.mkv", MediaType: "tv", Episode: 2, BindEpisodeOffset: 19},
+			want: 21,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pq := ParseMatchQuery(tc.req)
+			if pq.Episode != tc.want {
+				t.Fatalf("got episode=%d want=%d (pq=%+v)", pq.Episode, tc.want, pq)
+			}
+		})
+	}
+}
+
+func TestLiveYunChuLing20MkvAndNoEmptyShells(t *testing.T) {
+	if os.Getenv("MOONCAST_LIVE_DANMAKU") != "1" {
+		t.Skip("set MOONCAST_LIVE_DANMAKU=1 to run live network regression")
+	}
+	svc := NewService(t.TempDir(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. 验证《云初令》20.mkv (P1 -> episode=1) 自动识别为第 20 集
+	resp, err := svc.Match(ctx, MatchRequest{
+		Title:       "云初令",
+		FileName:    "20.mkv",
+		MediaType:   "tv",
+		Episode:     1,
+		DurationSec: 2580,
+		Force:       true,
+	})
+	if err != nil {
+		t.Fatalf("Match err: %v", err)
+	}
+	if !resp.Matched || resp.Meta.EpisodeNum != 20 {
+		t.Fatalf("expected matched episode 20, got matched=%v meta=%+v reason=%s", resp.Matched, resp.Meta, resp.EmptyReason)
+	}
+	t.Logf("LIVE OK: %s · %s 第%d集 (%d条)", resp.Meta.ProviderLabel, resp.Meta.Title, resp.Meta.EpisodeNum, resp.Meta.Count)
+
+	// 2. 验证 SearchManual("云初令", "tv") 已过滤优酷/腾讯站外空壳卡与解说假剧
+	cands := svc.SearchManual(ctx, "云初令", "tv")
+	if len(cands) == 0 {
+		t.Fatalf("expected at least 1 valid candidate for 云初令")
+	}
+	for _, c := range cands {
+		t.Logf("  cand: [%s] %s (%d) ext=%s", c.ProviderName, c.Title, c.Year, c.ExternalID)
+		if c.Provider == "tencent" && strings.HasPrefix(strings.ToLower(c.ExternalID), "sdp") {
+			t.Fatalf("leaked Tencent off-site sdp shell card: %+v", c)
+		}
+		if c.Provider == "youku" && strings.Contains(c.Title, "解读") {
+			t.Fatalf("leaked Youku commentary card: %+v", c)
+		}
+		if c.Provider == "youku" && c.ExternalID == "feef040a1412496e8da8" {
+			t.Fatalf("leaked Youku isYouku=0 shell card: %+v", c)
+		}
 	}
 }

@@ -15,6 +15,11 @@ import (
 	"mooncast/internal/httpx"
 )
 
+type epListCacheEntry struct {
+	items     []EpisodeCandidate
+	expiresAt time.Time
+}
+
 // Service 是月映纯 Go 内置零配置弹幕引擎总调度器。
 type Service struct {
 	hc        *http.Client
@@ -22,6 +27,9 @@ type Service struct {
 	cache     *Cache
 	providers map[string]Provider
 	sf        singleflight.Group
+
+	epCacheMu sync.RWMutex
+	epCache   map[string]epListCacheEntry
 }
 
 func NewService(dataDir string, log *slog.Logger) *Service {
@@ -38,6 +46,7 @@ func NewService(dataDir string, log *slog.Logger) *Service {
 		log:       log,
 		cache:     NewCache(dataDir, log),
 		providers: provs,
+		epCache:   make(map[string]epListCacheEntry, 32),
 	}
 }
 
@@ -84,7 +93,12 @@ func (s *Service) Match(ctx context.Context, req MatchRequest) (*MatchResponse, 
 		}
 		resp.Meta.OffsetSec = req.BindOffsetSec
 		resp.Meta.ElapsedMs = time.Since(t0).Milliseconds()
-		s.cache.Set(cKey, resp)
+		// 首播 duration_sec == 0 时防错配门禁未完全生效，仅写 5 分钟短内存缓存，绝不污染 30 天磁盘缓存
+		if req.DurationSec <= 0 && req.BindProvider == "" {
+			s.cache.SetWithOptions(cKey, resp, false, 5*time.Minute)
+		} else {
+			s.cache.Set(cKey, resp)
+		}
 		return resp, nil
 	})
 	if err != nil {
@@ -131,6 +145,9 @@ func (s *Service) fetchBound(ctx context.Context, pq ParsedQuery, req MatchReque
 			EmptyReason: "该绑定源暂未包含当前集数",
 			Items:       []Comment{},
 		}
+	}
+	if ep.DurationSec <= 0 && req.DurationSec > 0 {
+		ep.DurationSec = int(req.DurationSec)
 	}
 	raw, err := prov.FetchComments(ctx, ep)
 	if err != nil {
@@ -232,6 +249,9 @@ func (s *Service) matchAuto(ctx context.Context, pq ParsedQuery, req MatchReques
 				if !found {
 					ch <- fetchOutcome{cand: cand, reason: "episode_not_found"}
 					return
+				}
+				if ep.DurationSec <= 0 && req.DurationSec > 0 {
+					ep.DurationSec = int(req.DurationSec)
 				}
 				raw, ferr := prov.FetchComments(batchCtx, ep)
 				if ferr != nil {
@@ -421,7 +441,7 @@ func pickTopCandidates(sorted []AnimeCandidate, limit int) []AnimeCandidate {
 	return out
 }
 
-// SearchManual 供四端「换弹幕」手动搜索弹幕源，返回干净去重的多平台作品列表。
+// SearchManual 供四端「换弹幕」手动搜索弹幕源，按标题相关度排序并返回干净去重的多平台作品列表。
 func (s *Service) SearchManual(ctx context.Context, keyword, mediaType string) []AnimeCandidate {
 	kw := strings.TrimSpace(keyword)
 	if kw == "" {
@@ -431,9 +451,16 @@ func (s *Service) SearchManual(ctx context.Context, keyword, mediaType string) [
 	defer cancel()
 	raw := s.searchAllRaw(searchCtx, kw)
 	wantType := normalizeMediaType(mediaType)
+	wantCore := normalizeTitleCore(cleanMediaTitle(kw))
+	if wantCore == "" {
+		wantCore = normalizeTitleCore(kw)
+	}
 
-	seen := make(map[string]struct{}, len(raw))
-	out := make([]AnimeCandidate, 0, 24)
+	type rankedCand struct {
+		cand AnimeCandidate
+		rank int
+	}
+	bestByKey := make(map[string]rankedCand, len(raw))
 	for _, c := range raw {
 		if containsJunkKeyword(c.Title) || containsJunkKeyword(c.Channel) {
 			continue
@@ -441,36 +468,102 @@ func (s *Service) SearchManual(ctx context.Context, keyword, mediaType string) [
 		if !manualSearchTypeAllowed(wantType, c.MediaType) {
 			continue
 		}
+		candCore := normalizeTitleCore(cleanMediaTitle(c.Title))
+		if candCore == "" {
+			candCore = normalizeTitleCore(c.Title)
+		}
+		r := 0
+		if wantCore != "" && candCore == wantCore {
+			r += 100
+		} else if wantCore != "" && matchTitleWithAllowedSuffix(wantCore, candCore) {
+			r += 85
+		} else if wantCore != "" && strings.HasPrefix(candCore, wantCore) {
+			r += 60
+		} else if wantCore != "" && (strings.Contains(candCore, wantCore) || strings.Contains(wantCore, candCore)) {
+			r += 40
+		}
+		if !strings.HasPrefix(c.ExternalID, "kan360:") {
+			r += 5
+		}
+		if c.EpisodeCount > 0 {
+			r += 3
+		}
+		if c.Year > 0 {
+			r += 2
+		}
+
 		key := c.Provider + "|" + normalizeTitleCore(c.Title) + "|" + fmt.Sprintf("%d", c.Year)
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
 		c.ProviderName = ProviderLabel(c.Provider)
-		c.Episodes = nil // 搜索列表不带冗长分集，选中后再查
-		out = append(out, c)
-		if len(out) >= 30 {
-			break
+		c.Episodes = nil
+		if prev, exists := bestByKey[key]; !exists || r > prev.rank || (r == prev.rank && c.EpisodeCount > prev.cand.EpisodeCount) {
+			bestByKey[key] = rankedCand{cand: c, rank: r}
 		}
+	}
+	ranked := make([]rankedCand, 0, len(bestByKey))
+	for _, rc := range bestByKey {
+		ranked = append(ranked, rc)
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].rank != ranked[j].rank {
+			return ranked[i].rank > ranked[j].rank
+		}
+		if ranked[i].cand.Year != ranked[j].cand.Year {
+			return ranked[i].cand.Year > ranked[j].cand.Year
+		}
+		if ranked[i].cand.EpisodeCount != ranked[j].cand.EpisodeCount {
+			return ranked[i].cand.EpisodeCount > ranked[j].cand.EpisodeCount
+		}
+		return ranked[i].cand.Provider < ranked[j].cand.Provider
+	})
+	limit := 30
+	if len(ranked) < limit {
+		limit = len(ranked)
+	}
+	out := make([]AnimeCandidate, 0, limit)
+	for i := 0; i < limit; i++ {
+		out = append(out, ranked[i].cand)
 	}
 	return out
 }
 
-// ListManualEpisodes 返回用户手动选中的某个平台作品的完整分集列表。
+// ListManualEpisodes 返回用户手动选中的某个平台作品的完整分集列表（带 10 分钟内存缓存）。
 func (s *Service) ListManualEpisodes(ctx context.Context, provider, externalID string) ([]EpisodeCandidate, error) {
-	prov, ok := s.providers[strings.TrimSpace(provider)]
+	pKey := strings.TrimSpace(provider)
+	extKey := strings.TrimSpace(externalID)
+	prov, ok := s.providers[pKey]
 	if !ok {
 		return nil, fmt.Errorf("不支持的弹幕平台：%s", provider)
 	}
+	cacheKey := pKey + "|" + extKey
+	now := time.Now()
+	s.epCacheMu.RLock()
+	if ent, hit := s.epCache[cacheKey]; hit && now.Before(ent.expiresAt) {
+		cp := make([]EpisodeCandidate, len(ent.items))
+		copy(cp, ent.items)
+		s.epCacheMu.RUnlock()
+		return cp, nil
+	}
+	s.epCacheMu.RUnlock()
+
 	eps, err := prov.ListEpisodes(ctx, AnimeCandidate{
 		Provider:   prov.Name(),
-		ExternalID: strings.TrimSpace(externalID),
+		ExternalID: extKey,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if eps == nil {
 		eps = []EpisodeCandidate{}
+	}
+	if len(eps) > 0 {
+		s.epCacheMu.Lock()
+		if len(s.epCache) >= 128 {
+			s.epCache = make(map[string]epListCacheEntry, 32)
+		}
+		cp := make([]EpisodeCandidate, len(eps))
+		copy(cp, eps)
+		s.epCache[cacheKey] = epListCacheEntry{items: cp, expiresAt: now.Add(10 * time.Minute)}
+		s.epCacheMu.Unlock()
 	}
 	return eps, nil
 }

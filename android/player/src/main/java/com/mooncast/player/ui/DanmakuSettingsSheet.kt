@@ -19,6 +19,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.isVisible
 import com.mooncast.player.danmaku.DanmakuCandidate
+import com.mooncast.player.danmaku.DanmakuEpisodeOption
 import com.mooncast.player.danmaku.DanmakuMatchMeta
 import com.mooncast.player.danmaku.DanmakuPrefs
 import kotlinx.coroutines.CoroutineScope
@@ -48,7 +49,9 @@ object DanmakuSettingsSheet {
         onPrefsChanged: (DanmakuPrefs) -> Unit,
         onSearchCandidates: suspend (String) -> List<DanmakuCandidate>,
         onBindCandidate: suspend (DanmakuCandidate) -> Unit,
-        onResetAuto: suspend () -> Unit
+        onResetAuto: suspend () -> Unit,
+        onSelectEpisode: (suspend (Int) -> Unit)? = null,
+        onListEpisodes: (suspend (String, String) -> List<DanmakuEpisodeOption>)? = null
     ) {
         val density = activity.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).roundToInt()
@@ -361,10 +364,151 @@ object DanmakuSettingsSheet {
 
         root.addView(stylePane)
 
-        // ---- Tab 2 Container: 换弹幕（独立搜索与选源页） ----
+        // ---- Tab 2 Container: 换弹幕（独立搜索与选源页 + 集数校准） ----
         val switchPane = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             isVisible = false
+        }
+
+        if (meta != null && meta.provider.isNotBlank() && meta.externalId.isNotBlank() && meta.episodeNum > 0 && onSelectEpisode != null) {
+            val epCard = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = GradientDrawable().apply {
+                    setColor(Color.WHITE)
+                    setStroke(dp(1), Color.parseColor("#CBD5E1"))
+                    cornerRadius = dp(10).toFloat()
+                }
+            }
+            val epTopRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val offTag = when {
+                meta.episodeOffset > 0 -> " (+${meta.episodeOffset})"
+                meta.episodeOffset < 0 -> " (${meta.episodeOffset})"
+                else -> ""
+            }
+            val epTitleTv = TextView(activity).apply {
+                text = "集数校准：第${meta.episodeNum}集$offTag"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#0F172A"))
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            val epGridBox = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                isVisible = false
+            }
+            var epGridLoaded = false
+            fun makeSmallBtn(label: String, primary: Boolean, onClick: () -> Unit): TextView =
+                TextView(activity).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTextColor(if (primary) Color.WHITE else Color.parseColor("#334155"))
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    background = GradientDrawable().apply {
+                        setColor(if (primary) Color.parseColor("#2563EB") else Color.parseColor("#E2E8F0"))
+                        cornerRadius = dp(7).toFloat()
+                    }
+                    setOnClickListener { onClick() }
+                }
+            fun triggerSelectEp(target: Int) {
+                if (target <= 0) return
+                scope.launch {
+                    runCatching { onSelectEpisode(target) }
+                        .onSuccess { safeDismiss() }
+                        .onFailure {
+                            Toast.makeText(activity, it.message ?: "校准集数失败", Toast.LENGTH_SHORT).show()
+                        }
+                }
+            }
+            val btnPrevEp = makeSmallBtn("-1集", false) {
+                if (meta.episodeNum > 1) triggerSelectEp(meta.episodeNum - 1)
+            }
+            val btnPickEp = makeSmallBtn("选集", true) {
+                if (epGridBox.isVisible) {
+                    epGridBox.isVisible = false
+                    return@makeSmallBtn
+                }
+                epGridBox.isVisible = true
+                if (!epGridLoaded && onListEpisodes != null) {
+                    epGridLoaded = true
+                    epGridBox.removeAllViews()
+                    epGridBox.addView(TextView(activity).apply {
+                        text = "正在加载该源分集…"
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        setTextColor(Color.parseColor("#64748B"))
+                        setPadding(dp(4), dp(6), dp(4), dp(4))
+                    })
+                    scope.launch {
+                        val eps = runCatching { withContext(Dispatchers.IO) { onListEpisodes(meta.provider, meta.externalId) } }
+                            .getOrDefault(emptyList())
+                        epGridBox.removeAllViews()
+                        if (eps.isEmpty()) {
+                            epGridBox.addView(TextView(activity).apply {
+                                text = "暂无可选分集"
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                                setTextColor(Color.parseColor("#64748B"))
+                                setPadding(dp(4), dp(6), dp(4), dp(4))
+                            })
+                        } else {
+                            val cols = 5
+                            eps.take(150).chunked(cols).forEach { chunk ->
+                                val row = LinearLayout(activity).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                }
+                                chunk.forEachIndexed { cIdx, ep ->
+                                    val active = ep.episodeNum == meta.episodeNum
+                                    val cell = TextView(activity).apply {
+                                        text = ep.episodeNum.toString()
+                                        gravity = Gravity.CENTER
+                                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                                        setTextColor(if (active) Color.WHITE else Color.parseColor("#334155"))
+                                        setPadding(dp(2), dp(5), dp(2), dp(5))
+                                        background = GradientDrawable().apply {
+                                            setColor(if (active) Color.parseColor("#2563EB") else Color.parseColor("#F1F5F9"))
+                                            cornerRadius = dp(6).toFloat()
+                                        }
+                                        setOnClickListener { triggerSelectEp(ep.episodeNum) }
+                                    }
+                                    row.addView(cell, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                        if (cIdx > 0) marginStart = dp(4)
+                                    })
+                                }
+                                repeat(cols - chunk.size) {
+                                    row.addView(android.view.View(activity), LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(4) })
+                                }
+                                epGridBox.addView(row, LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply { topMargin = dp(5) })
+                            }
+                        }
+                    }
+                }
+            }
+            val btnNextEp = makeSmallBtn("+1集", false) {
+                triggerSelectEp(meta.episodeNum + 1)
+            }
+            epTopRow.addView(epTitleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            epTopRow.addView(btnPrevEp)
+            if (onListEpisodes != null) {
+                epTopRow.addView(btnPickEp, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(5) })
+            }
+            epTopRow.addView(btnNextEp, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(5) })
+            epCard.addView(epTopRow)
+            epCard.addView(epGridBox)
+            switchPane.addView(epCard, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) })
         }
 
         val searchRow = LinearLayout(activity).apply {

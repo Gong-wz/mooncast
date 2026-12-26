@@ -19,6 +19,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.isVisible
 import com.mooncast.player.danmaku.DanmakuCandidate
+import com.mooncast.player.danmaku.DanmakuEpisodeOption
 import com.mooncast.player.danmaku.DanmakuMatchMeta
 import com.mooncast.player.danmaku.DanmakuPrefs
 import com.mooncast.player.ui.showPlayerCard
@@ -50,7 +51,9 @@ object TvDanmakuDialog {
         onPrefsChanged: (DanmakuPrefs) -> Unit,
         onSearchCandidates: suspend (String) -> List<DanmakuCandidate>,
         onBindCandidate: suspend (DanmakuCandidate) -> Unit,
-        onResetAuto: suspend () -> Unit
+        onResetAuto: suspend () -> Unit,
+        onSelectEpisode: (suspend (Int) -> Unit)? = null,
+        onListEpisodes: (suspend (String, String) -> List<DanmakuEpisodeOption>)? = null
     ) {
         val density = activity.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).roundToInt()
@@ -465,10 +468,86 @@ object TvDanmakuDialog {
         ))
         root.addView(stylePane)
 
-        // ---- Tab 2 Container: 换弹幕 ----
+        // ---- Tab 2 Container: 换弹幕（含集数校准） ----
         val switchPane = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             isVisible = false
+        }
+
+        if (meta != null && meta.provider.isNotBlank() && meta.externalId.isNotBlank() && meta.episodeNum > 0 && onSelectEpisode != null) {
+            val epRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(7), dp(10), dp(7))
+                background = GradientDrawable().apply {
+                    setColor(Color.WHITE)
+                    setStroke(dp(1), Color.parseColor("#CBD5E1"))
+                    cornerRadius = dp(10).toFloat()
+                }
+            }
+            val offTag = when {
+                meta.episodeOffset > 0 -> " (+${meta.episodeOffset})"
+                meta.episodeOffset < 0 -> " (${meta.episodeOffset})"
+                else -> ""
+            }
+            val epLabel = TextView(activity).apply {
+                text = "集数校准：第${meta.episodeNum}集$offTag"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(Color.parseColor("#0F172A"))
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            fun makeTvSmallBtn(label: String, primary: Boolean, onClick: () -> Unit): TextView =
+                TextView(activity).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(dp(10), dp(5), dp(10), dp(5))
+                    fun styleBtn(focused: Boolean) {
+                        setTextColor(if (primary || focused) Color.WHITE else Color.parseColor("#334155"))
+                        background = GradientDrawable().apply {
+                            setColor(
+                                when {
+                                    focused -> Color.parseColor("#1D4ED8")
+                                    primary -> Color.parseColor("#2563EB")
+                                    else -> Color.parseColor("#E2E8F0")
+                                }
+                            )
+                            if (focused) setStroke(dp(2), Color.parseColor("#93C5FD"))
+                            cornerRadius = dp(7).toFloat()
+                        }
+                    }
+                    styleBtn(false)
+                    setOnFocusChangeListener { _, focused -> styleBtn(focused) }
+                    setOnClickListener { onClick() }
+                }
+            fun triggerTvEp(target: Int) {
+                if (target <= 0) return
+                scope.launch {
+                    runCatching { onSelectEpisode(target) }
+                        .onSuccess { safeDismiss() }
+                        .onFailure {
+                            Toast.makeText(activity, it.message ?: "校准集数失败", Toast.LENGTH_SHORT).show()
+                        }
+                }
+            }
+            val btnEpDec = makeTvSmallBtn("-1集", false) {
+                if (meta.episodeNum > 1) triggerTvEp(meta.episodeNum - 1)
+            }
+            val btnEpInc = makeTvSmallBtn("+1集", true) {
+                triggerTvEp(meta.episodeNum + 1)
+            }
+            epRow.addView(epLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            epRow.addView(btnEpDec)
+            epRow.addView(btnEpInc, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(6) })
+            switchPane.addView(epRow, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) })
         }
 
         val searchBar = LinearLayout(activity).apply {

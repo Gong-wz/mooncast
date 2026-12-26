@@ -77,15 +77,16 @@ func NormalizeDanmakuPrefs(p UserDanmakuPrefs) UserDanmakuPrefs {
 
 // DanmakuBinding 记录用户为某部剧手动改绑的弹幕源（切下集自动沿用同源）。
 type DanmakuBinding struct {
-	ID         int64   `json:"id"`
-	UserID     int64   `json:"user_id"`
-	MediaKey   string  `json:"media_key"`
-	Provider   string  `json:"provider"`
-	ExternalID string  `json:"external_id"`
-	Title      string  `json:"title"`
-	Year       int     `json:"year"`
-	OffsetSec  float64 `json:"offset_sec"`
-	UpdatedAt  int64   `json:"updated_at"`
+	ID            int64   `json:"id"`
+	UserID        int64   `json:"user_id"`
+	MediaKey      string  `json:"media_key"`
+	Provider      string  `json:"provider"`
+	ExternalID    string  `json:"external_id"`
+	Title         string  `json:"title"`
+	Year          int     `json:"year"`
+	OffsetSec     float64 `json:"offset_sec"`
+	EpisodeOffset int     `json:"episode_offset"`
+	UpdatedAt     int64   `json:"updated_at"`
 }
 
 func (d *DB) GetUserDanmakuPrefs(ctx context.Context, userID int64) (UserDanmakuPrefs, error) {
@@ -142,11 +143,11 @@ func (d *DB) GetDanmakuBinding(ctx context.Context, userID int64, mediaKey strin
 	}
 	var b DanmakuBinding
 	err := d.sql.QueryRowContext(ctx, `
-		SELECT id, user_id, media_key, provider, external_id, title, year, offset_sec, updated_at
+		SELECT id, user_id, media_key, provider, external_id, title, year, offset_sec, episode_offset, updated_at
 		FROM danmaku_bindings
 		WHERE user_id = ? AND media_key = ?
 	`, userID, mediaKey).Scan(
-		&b.ID, &b.UserID, &b.MediaKey, &b.Provider, &b.ExternalID, &b.Title, &b.Year, &b.OffsetSec, &b.UpdatedAt,
+		&b.ID, &b.UserID, &b.MediaKey, &b.Provider, &b.ExternalID, &b.Title, &b.Year, &b.OffsetSec, &b.EpisodeOffset, &b.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -167,16 +168,17 @@ func (d *DB) UpsertDanmakuBinding(ctx context.Context, b *DanmakuBinding) error 
 	b.Title = strings.TrimSpace(b.Title)
 	b.UpdatedAt = time.Now().Unix()
 	_, err := d.sql.ExecContext(ctx, `
-		INSERT INTO danmaku_bindings (user_id, media_key, provider, external_id, title, year, offset_sec, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO danmaku_bindings (user_id, media_key, provider, external_id, title, year, offset_sec, episode_offset, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id, media_key) DO UPDATE SET
-			provider    = excluded.provider,
-			external_id = excluded.external_id,
-			title       = excluded.title,
-			year        = excluded.year,
-			offset_sec  = excluded.offset_sec,
-			updated_at  = excluded.updated_at
-	`, b.UserID, b.MediaKey, b.Provider, b.ExternalID, b.Title, b.Year, b.OffsetSec, b.UpdatedAt)
+			provider       = excluded.provider,
+			external_id    = excluded.external_id,
+			title          = excluded.title,
+			year           = excluded.year,
+			offset_sec     = excluded.offset_sec,
+			episode_offset = excluded.episode_offset,
+			updated_at     = excluded.updated_at
+	`, b.UserID, b.MediaKey, b.Provider, b.ExternalID, b.Title, b.Year, b.OffsetSec, b.EpisodeOffset, b.UpdatedAt)
 	return err
 }
 

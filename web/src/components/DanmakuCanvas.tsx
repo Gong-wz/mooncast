@@ -59,6 +59,9 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
   const cursorRef = useRef<number>(0);
   const lastVideoTimeRef = useRef<number>(-1);
   const lastItemsRef = useRef<CompactDanmakuItem[]>(items);
+  const anchorVideoRef = useRef<number>(-1);
+  const anchorWallRef = useRef<number>(0);
+  const lastDrawSigRef = useRef<string>('');
 
   prefsRef.current = prefs;
   itemsRef.current = items;
@@ -70,6 +73,8 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       lastItemsRef.current = items;
       activeRef.current = [];
       lastVideoTimeRef.current = -1;
+      anchorVideoRef.current = -1;
+      lastDrawSigRef.current = '';
       const v = videoRef.current;
       cursorRef.current = v ? binarySearchFirst(items, (v.currentTime || 0) - offsetRef.current) : 0;
     }
@@ -114,6 +119,8 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
     const onSeekClear = () => {
       activeRef.current = [];
       lastVideoTimeRef.current = -1;
+      anchorVideoRef.current = -1;
+      lastDrawSigRef.current = '';
     };
     const videoEl = videoRef.current;
     videoEl?.addEventListener('seeked', onSeekClear);
@@ -122,7 +129,10 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       rafId = requestAnimationFrame(renderFrame);
       const p = prefsRef.current;
       if (!p.enabled) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        if (lastDrawSigRef.current !== 'off') {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          lastDrawSigRef.current = 'off';
+        }
         return;
       }
       const v = videoRef.current;
@@ -130,14 +140,43 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
 
       const curItems = itemsRef.current;
       if (!curItems || curItems.length === 0) {
-        if (activeRef.current.length > 0) {
+        if (activeRef.current.length > 0 || lastDrawSigRef.current !== 'empty') {
           activeRef.current = [];
           ctx.clearRect(0, 0, canvas.width, canvas.height);
+          lastDrawSigRef.current = 'empty';
         }
         return;
       }
 
-      const t = (v.currentTime || 0) - offsetRef.current;
+      const rawT = (v.currentTime || 0) - offsetRef.current;
+      const nowWall = performance.now() / 1000;
+      const isPlaying = !v.paused && !v.ended && v.readyState >= 2;
+      const rateMul = Math.max(0.5, Math.min(2.5, v.playbackRate || 1.0));
+
+      // 单调墙钟平滑插值：彻底消除 Safari HLS / 120Hz 屏幕下 video.currentTime 阶梯微抖
+      let t = rawT;
+      if (!isPlaying || anchorVideoRef.current < 0) {
+        anchorVideoRef.current = rawT;
+        anchorWallRef.current = nowWall;
+        t = rawT;
+      } else {
+        const predicted = anchorVideoRef.current + (nowWall - anchorWallRef.current) * rateMul;
+        if (Math.abs(rawT - predicted) > 0.14) {
+          anchorVideoRef.current = rawT;
+          anchorWallRef.current = nowWall;
+          t = rawT;
+        } else {
+          t = predicted;
+        }
+      }
+
+      // 暂停且样式/尺寸/时间未变时跳过重绘，零闲置 GPU 消耗
+      const drawSig = `${isPlaying ? 1 : 0}|${t.toFixed(3)}|${cssW}x${cssH}|${p.font_scale}|${p.speed}|${p.opacity}|${p.area}|${activeRef.current.length}`;
+      if (!isPlaying && drawSig === lastDrawSigRef.current) {
+        return;
+      }
+      lastDrawSigRef.current = drawSig;
+
       const lastT = lastVideoTimeRef.current;
 
       // Seek > 2.5s 或回退 > 0.3s：立刻清屏重定位，防止糊脸
@@ -163,9 +202,8 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       ctx.globalAlpha = Math.max(0.2, Math.min(1, p.opacity ?? 0.8));
 
       // 仅在播放态发射新弹幕（暂停时保持画面静止）
-      if (!v.paused && !v.ended) {
+      if (isPlaying) {
         const speedMul = Math.max(0.5, Math.min(2.0, p.speed || 1.0));
-        const rateMul = Math.max(0.5, Math.min(2.5, v.playbackRate || 1.0));
         const scrollDur = 8.2 / (speedMul * rateMul);
         const fixedDur = 4.2 / rateMul;
 

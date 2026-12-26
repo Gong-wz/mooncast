@@ -845,12 +845,22 @@ class MoonCastApiClient(
         return com.mooncast.player.danmaku.DanmakuCompactParser.parseCandidates(raw?.optJSONArray("items"))
     }
 
+    fun listDanmakuEpisodes(
+        provider: String,
+        externalId: String
+    ): List<com.mooncast.player.danmaku.DanmakuEpisodeOption> {
+        val qs = "provider=${encode(provider)}&external_id=${encode(externalId)}"
+        val raw = requestJson("GET", "/api/v1/danmaku/episodes?$qs", timeoutSeconds = 15) as? JSONObject
+        return com.mooncast.player.danmaku.DanmakuCompactParser.parseEpisodes(raw?.optJSONArray("items"))
+    }
+
     fun bindDanmaku(
         mediaKey: String,
         candidate: com.mooncast.player.danmaku.DanmakuCandidate,
         fileName: String = "",
         season: Int = 0,
         episode: Int = 0,
+        episodeOverride: Int = 0,
         durationSec: Int = 0
     ): com.mooncast.player.danmaku.DanmakuMatchResult {
         val body = JSONObject()
@@ -864,6 +874,9 @@ class MoonCastApiClient(
             .put("season", season)
             .put("episode", episode)
             .put("duration_sec", durationSec)
+        if (episodeOverride > 0) {
+            body.put("episode_override", episodeOverride)
+        }
         val raw = requestJson("POST", "/api/v1/danmaku/bind", body = body, timeoutSeconds = 20)
         return com.mooncast.player.danmaku.DanmakuCompactParser.parseMatchResponse(raw as? JSONObject)
     }

@@ -393,11 +393,15 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
   const effectiveShareUrl = sessionState?.share_url || input.shareUrl || '';
   const effectiveSharePwd = sessionState?.share_pwd || input.sharePwd || '';
 
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
   const flashOSD = useCallback((text: string) => {
     setOsdText(text);
     if (osdTimerRef.current) window.clearTimeout(osdTimerRef.current);
     osdTimerRef.current = window.setTimeout(() => setOsdText(''), 1400);
   }, []);
+  const flashOSDRef = useRef(flashOSD);
+  flashOSDRef.current = flashOSD;
 
   const bumpControls = useCallback(() => {
     setControlsVisible(true);
@@ -1003,77 +1007,91 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
 
   const currentDanmakuContext = useMemo(() => {
     const libEp = input.episodes?.find((e) => e.quark_fid === currentFid);
-    const epCount = Math.max(input.episodes?.length || 0, input.shareEpisodes?.length || 0);
+    const epCount = Math.max(input.episodes?.length || 0, shareEpisodes.length, episodeList.length);
     const mediaType =
       input.session?.media_type === 'tv' || epCount > 1 || (libEp && libEp.episode_num > 0 && epCount > 1)
         ? 'tv'
         : 'movie';
+    const fallbackEp = epCount > 1 && currentEpIdx >= 0 ? currentEpIdx + 1 : 0;
     return {
       title: input.title,
       fileName: playData.file_name || '',
       mediaType,
       season: libEp?.season_num || 0,
-      episode: libEp?.episode_num || 0,
+      episode: libEp?.episode_num || fallbackEp,
     };
-  }, [currentFid, input.episodes, input.session?.media_type, input.shareEpisodes?.length, input.title, playData.file_name]);
+  }, [currentEpIdx, currentFid, episodeList.length, input.episodes, input.session?.media_type, input.title, playData.file_name, shareEpisodes.length]);
 
-  // 仅当弹幕处于开启状态时按需自动匹配拉取；关闭状态下 0 网络请求
+  const hasValidDuration = duration > 10;
+  const durationLatestRef = useRef(duration);
+  durationLatestRef.current = duration;
+
+  // 仅当弹幕处于开启状态时按需自动匹配拉取；若刚开播尚未读出视频总时长，最多短等 900ms 等时长就绪再发请求，防止 duration_sec=0 跳过防错配门禁
   useEffect(() => {
     if (!danmakuPrefs.enabled) {
       setDanmakuLoading(false);
       return;
     }
-    const durBucket = duration > 60 ? Math.round(duration / 30) * 30 : 0;
     const reqKey = `${currentFid}|${currentDanmakuContext.fileName}|${mediaKey}|${danmakuReloadSeq}`;
     if (danmakuFetchKeyRef.current === reqKey && danmakuItems.length > 0 && danmakuReloadSeq === 0) {
       return;
     }
-    danmakuFetchKeyRef.current = reqKey;
 
     const ac = new AbortController();
-    setDanmakuLoading(true);
-    setDanmakuEmptyReason('');
-    api
-      .matchDanmaku(
-        {
-          title: currentDanmakuContext.title,
-          file_name: currentDanmakuContext.fileName,
-          media_type: currentDanmakuContext.mediaType,
-          season: currentDanmakuContext.season,
-          episode: currentDanmakuContext.episode,
-          duration_sec: durBucket > 0 ? duration : 0,
-          media_key: mediaKey,
-          force: danmakuReloadSeq > 0,
-        },
-        ac.signal
-      )
-      .then((res) => {
-        if (ac.signal.aborted) return;
-        if (res.matched && Array.isArray(res.items) && res.items.length > 0) {
-          setDanmakuItems(res.items);
-          setDanmakuMeta(res.meta || null);
-          setDanmakuEmptyReason('');
-        } else {
+    let delayTimer: number | null = null;
+    const fireMatch = () => {
+      danmakuFetchKeyRef.current = reqKey;
+      setDanmakuLoading(true);
+      setDanmakuEmptyReason('');
+      const durNow = durationLatestRef.current > 10 ? durationLatestRef.current : 0;
+      api
+        .matchDanmaku(
+          {
+            title: currentDanmakuContext.title,
+            file_name: currentDanmakuContext.fileName,
+            media_type: currentDanmakuContext.mediaType,
+            season: currentDanmakuContext.season,
+            episode: currentDanmakuContext.episode,
+            duration_sec: durNow,
+            media_key: mediaKey,
+            force: danmakuReloadSeq > 0,
+          },
+          ac.signal
+        )
+        .then((res) => {
+          if (ac.signal.aborted) return;
+          if (res.matched && Array.isArray(res.items) && res.items.length > 0) {
+            setDanmakuItems(res.items);
+            setDanmakuMeta(res.meta || null);
+            setDanmakuEmptyReason('');
+          } else {
+            setDanmakuItems([]);
+            setDanmakuMeta(res.meta || null);
+            setDanmakuEmptyReason(res.empty_reason || '暂未匹配到有效弹幕');
+          }
+        })
+        .catch((err: unknown) => {
+          if (ac.signal.aborted) return;
           setDanmakuItems([]);
-          setDanmakuMeta(res.meta || null);
-          setDanmakuEmptyReason(res.empty_reason || '暂未匹配到有效弹幕');
-        }
-      })
-      .catch((err: unknown) => {
-        if (ac.signal.aborted) return;
-        setDanmakuItems([]);
-        setDanmakuEmptyReason(err instanceof Error ? err.message : '弹幕拉取失败');
-      })
-      .finally(() => {
-        if (!ac.signal.aborted) setDanmakuLoading(false);
-      });
+          setDanmakuEmptyReason(err instanceof Error ? err.message : '弹幕拉取失败');
+        })
+        .finally(() => {
+          if (!ac.signal.aborted) setDanmakuLoading(false);
+        });
+    };
+
+    if (hasValidDuration || danmakuReloadSeq > 0) {
+      fireMatch();
+    } else {
+      delayTimer = window.setTimeout(fireMatch, 900);
+    }
 
     return () => {
+      if (delayTimer !== null) window.clearTimeout(delayTimer);
       ac.abort();
     };
-    // 刻意不把 duration 细粒度变化加入依赖，仅切集/开关/手动刷新时拉取
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [danmakuPrefs.enabled, currentFid, currentDanmakuContext.fileName, currentDanmakuContext.title, mediaKey, danmakuReloadSeq]);
+  }, [danmakuPrefs.enabled, hasValidDuration, currentFid, currentDanmakuContext.fileName, currentDanmakuContext.title, mediaKey, danmakuReloadSeq]);
 
   const handleBindDanmaku = useCallback(
     async (cand: DanmakuSearchCandidate) => {
@@ -1093,7 +1111,7 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
           year: cand.year,
           season: currentDanmakuContext.season,
           episode: currentDanmakuContext.episode,
-          duration_sec: duration > 0 ? Math.round(duration) : 0,
+          duration_sec: durationLatestRef.current > 0 ? Math.round(durationLatestRef.current) : 0,
         });
         if (res.matched && res.items?.length) {
           setDanmakuItems(res.items);
@@ -1102,12 +1120,17 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
           if (!danmakuPrefs.enabled) {
             updateDanmakuPrefs({ enabled: true }, true);
           }
-          flashOSD(`已切换弹幕：${cand.provider_name || cand.provider} · ${cand.title}`);
+          flashOSDRef.current(`已切换弹幕：${cand.provider_label || cand.provider_name || cand.provider} · ${cand.title}`);
+        } else if (res.empty_kind === 'failed') {
+          // 空壳/坏源拉不到分集：保留原有正常弹幕，仅报错提示，绝不清空当前画面
+          const reason = res.empty_reason || '该源暂无可用分集';
+          onNotifyRef.current(reason, 'error');
+          throw new Error(reason);
         } else {
           setDanmakuItems([]);
           setDanmakuMeta(res.meta || null);
           setDanmakuEmptyReason(res.empty_reason || '该源本集暂无弹幕');
-          onNotify(res.empty_reason || '该源本集暂无弹幕', 'error');
+          onNotifyRef.current(res.empty_reason || '该源本集暂无弹幕', 'error');
         }
       } finally {
         setDanmakuLoading(false);
@@ -1119,9 +1142,63 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
       currentDanmakuContext.mediaType,
       currentDanmakuContext.season,
       danmakuPrefs.enabled,
-      duration,
       mediaKey,
-      onNotify,
+      onRequireAuth,
+      updateDanmakuPrefs,
+      user.authenticated,
+    ]
+  );
+
+  const handleSelectDanmakuEpisode = useCallback(
+    async (targetEpisode: number) => {
+      if (!user.authenticated) {
+        onRequireAuth();
+        throw new Error('请先登录后校准弹幕集数');
+      }
+      if (!danmakuMeta?.provider || !danmakuMeta?.external_id || targetEpisode <= 0) return;
+      setDanmakuLoading(true);
+      try {
+        const res = await api.bindDanmaku({
+          media_key: mediaKey,
+          provider: danmakuMeta.provider,
+          external_id: danmakuMeta.external_id,
+          title: danmakuMeta.title,
+          file_name: currentDanmakuContext.fileName,
+          media_type: currentDanmakuContext.mediaType,
+          year: danmakuMeta.year || 0,
+          season: currentDanmakuContext.season,
+          episode: currentDanmakuContext.episode,
+          episode_override: targetEpisode,
+          duration_sec: durationLatestRef.current > 0 ? Math.round(durationLatestRef.current) : 0,
+        });
+        if (res.matched && res.items?.length) {
+          setDanmakuItems(res.items);
+          setDanmakuMeta(res.meta || null);
+          setDanmakuEmptyReason('');
+          if (!danmakuPrefs.enabled) {
+            updateDanmakuPrefs({ enabled: true }, true);
+          }
+          const offTip = res.meta?.episode_offset
+            ? `（已记住偏移 ${res.meta.episode_offset > 0 ? '+' : ''}${res.meta.episode_offset} 集）`
+            : '';
+          flashOSDRef.current(`已校准弹幕至第 ${targetEpisode} 集${offTip}`);
+        } else {
+          const reason = res.empty_reason || `第 ${targetEpisode} 集暂无弹幕`;
+          onNotifyRef.current(reason, 'error');
+          throw new Error(reason);
+        }
+      } finally {
+        setDanmakuLoading(false);
+      }
+    },
+    [
+      currentDanmakuContext.episode,
+      currentDanmakuContext.fileName,
+      currentDanmakuContext.mediaType,
+      currentDanmakuContext.season,
+      danmakuMeta,
+      danmakuPrefs.enabled,
+      mediaKey,
       onRequireAuth,
       updateDanmakuPrefs,
       user.authenticated,
@@ -1505,7 +1582,7 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
 
     const handleHardReload = (resumeSec: number) => {
       pendingResumeRef.current = resumeSec;
-      flashOSD('检测到缓冲中断，已自动恢复播放');
+      flashOSDRef.current('检测到缓冲中断，已自动恢复播放');
       setReloadNonce((n) => n + 1);
     };
 
@@ -1568,7 +1645,7 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
               if (nextQ) {
                 autoFallbackRef.current.add(attemptKey);
                 setSelectedRes(nextQ.resolution);
-                onNotify(`${res.toUpperCase()} HLS 加载异常，已自动切换至 ${nextQ.label}`);
+                onNotifyRef.current(`${res.toUpperCase()} HLS 加载异常，已自动切换至 ${nextQ.label}`);
                 return;
               }
             }
@@ -1610,7 +1687,7 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
       hlsRef.current = null;
       resetVideoElement(video);
     };
-  }, [activeStream, playData.original, reloadNonce, currentFid, playData.file_name, playData.transcodes, onNotify, flashOSD]);
+  }, [activeStream, playData.original, reloadNonce, currentFid, playData.file_name, playData.transcodes]);
 
   // Apply volume, muted, rate
   useEffect(() => {
@@ -3324,6 +3401,7 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
                       authenticated={user.authenticated}
                       onChangePrefs={(patch) => updateDanmakuPrefs(patch)}
                       onBindCandidate={handleBindDanmaku}
+                      onSelectEpisode={handleSelectDanmakuEpisode}
                       onResetAuto={handleResetDanmakuAuto}
                       onRefresh={() => {
                         danmakuFetchKeyRef.current = '';

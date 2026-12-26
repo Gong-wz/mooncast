@@ -11,12 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type bilibiliProvider struct {
-	hc      *http.Client
-	buvidMu sync.Mutex
-	buvid3  string
+	hc             *http.Client
+	buvidMu        sync.Mutex
+	buvid3         string
+	buvidRefreshed time.Time
 }
 
 func newBilibiliProvider(hc *http.Client) *bilibiliProvider {
@@ -32,8 +34,21 @@ var (
 )
 
 func (p *bilibiliProvider) ensureBuvid(ctx context.Context) string {
+	return p.fetchBuvid(ctx, false)
+}
+
+func (p *bilibiliProvider) refreshBuvid(ctx context.Context) string {
+	return p.fetchBuvid(ctx, true)
+}
+
+func (p *bilibiliProvider) fetchBuvid(ctx context.Context, force bool) string {
 	p.buvidMu.Lock()
-	if p.buvid3 != "" {
+	if !force && p.buvid3 != "" {
+		b := p.buvid3
+		p.buvidMu.Unlock()
+		return b
+	}
+	if force && p.buvid3 != "" && time.Since(p.buvidRefreshed) < 25*time.Second {
 		b := p.buvid3
 		p.buvidMu.Unlock()
 		return b
@@ -53,9 +68,17 @@ func (p *bilibiliProvider) ensureBuvid(ctx context.Context) string {
 		if json.Unmarshal(body, &res) == nil && strings.TrimSpace(res.Data.B3) != "" {
 			p.buvidMu.Lock()
 			p.buvid3 = strings.TrimSpace(res.Data.B3)
+			p.buvidRefreshed = time.Now()
+			b := p.buvid3
 			p.buvidMu.Unlock()
-			return p.buvid3
+			return b
 		}
+	}
+	p.buvidMu.Lock()
+	b := p.buvid3
+	p.buvidMu.Unlock()
+	if b != "" {
+		return b
 	}
 	return "infoc"
 }
@@ -113,7 +136,7 @@ func (p *bilibiliProvider) Search(ctx context.Context, keyword string) ([]AnimeC
 				} `json:"data"`
 			}
 			if code == 412 || (code == http.StatusOK && json.Unmarshal(body, &res) == nil && res.Code == -412) {
-				p.ensureBuvid(ctx)
+				p.refreshBuvid(ctx)
 				code, _, body, err = httpGetBytes(ctx, p.hc, u, p.headers(), 4<<20)
 				if err != nil || code != http.StatusOK {
 					return

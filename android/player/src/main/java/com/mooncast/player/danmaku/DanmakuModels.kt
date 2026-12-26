@@ -45,14 +45,22 @@ data class DanmakuMatchMeta(
     val episodeTitle: String = "",
     val count: Int = 0,
     val bound: Boolean = false,
-    val offsetSec: Float = 0f
+    val offsetSec: Float = 0f,
+    val episodeOffset: Int = 0
 )
 
 data class DanmakuMatchResult(
     val matched: Boolean,
+    val emptyKind: String = "",
     val emptyReason: String = "",
     val meta: DanmakuMatchMeta = DanmakuMatchMeta(),
     val items: List<DanmakuComment> = emptyList()
+)
+
+data class DanmakuEpisodeOption(
+    val episodeNum: Int,
+    val title: String,
+    val episodeId: String
 )
 
 data class DanmakuCandidate(
@@ -79,8 +87,9 @@ object DanmakuCompactParser {
     }
 
     fun parseMatchResponse(obj: JSONObject?): DanmakuMatchResult {
-        if (obj == null) return DanmakuMatchResult(matched = false, emptyReason = "响应为空")
+        if (obj == null) return DanmakuMatchResult(matched = false, emptyKind = "failed", emptyReason = "响应为空")
         val matched = obj.optBoolean("matched", false)
+        val emptyKind = obj.optString("empty_kind", "")
         val emptyReason = obj.optString("empty_reason", "")
         val metaObj = obj.optJSONObject("meta")
         val meta = if (metaObj != null) {
@@ -94,7 +103,8 @@ object DanmakuCompactParser {
                 episodeTitle = metaObj.optString("episode_title", ""),
                 count = metaObj.optInt("count", 0),
                 bound = metaObj.optBoolean("bound", false),
-                offsetSec = metaObj.optDouble("offset_sec", 0.0).toFloat()
+                offsetSec = metaObj.optDouble("offset_sec", 0.0).toFloat(),
+                episodeOffset = metaObj.optInt("episode_offset", 0)
             )
         } else {
             DanmakuMatchMeta()
@@ -102,6 +112,7 @@ object DanmakuCompactParser {
         val items = parseCompactItems(obj.optJSONArray("items"))
         return DanmakuMatchResult(
             matched = matched && items.isNotEmpty(),
+            emptyKind = emptyKind,
             emptyReason = emptyReason,
             meta = meta.copy(count = if (meta.count > 0) meta.count else items.size),
             items = items
@@ -136,10 +147,13 @@ object DanmakuCompactParser {
             val extId = o.optString("external_id", "").trim()
             val title = o.optString("title", "").trim()
             if (prov.isEmpty() || extId.isEmpty() || title.isEmpty()) continue
+            val label = o.optString("provider_label", "").trim()
+                .ifEmpty { o.optString("provider_name", "").trim() }
+                .ifEmpty { prov }
             out.add(
                 DanmakuCandidate(
                     provider = prov,
-                    providerName = o.optString("provider_name", prov),
+                    providerName = label,
                     externalId = extId,
                     title = title,
                     mediaType = o.optString("media_type", ""),
@@ -147,6 +161,19 @@ object DanmakuCompactParser {
                     channel = o.optString("channel", "")
                 )
             )
+        }
+        return out
+    }
+
+    fun parseEpisodes(arr: JSONArray?): List<DanmakuEpisodeOption> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<DanmakuEpisodeOption>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val epNum = o.optInt("episode_num", i + 1)
+            val title = o.optString("title", "第${epNum}集").trim()
+            val epId = o.optString("episode_id", "").trim()
+            out.add(DanmakuEpisodeOption(episodeNum = if (epNum > 0) epNum else i + 1, title = title, episodeId = epId))
         }
         return out
     }

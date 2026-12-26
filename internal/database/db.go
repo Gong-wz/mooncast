@@ -235,6 +235,7 @@ func (d *DB) migrate() error {
 			title TEXT NOT NULL DEFAULT "",
 			year INTEGER NOT NULL DEFAULT 0,
 			offset_sec REAL NOT NULL DEFAULT 0,
+			episode_offset INTEGER NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL DEFAULT 0,
 			UNIQUE(user_id, media_key)
 		);`,
@@ -291,6 +292,9 @@ func (d *DB) migrate() error {
 		return err
 	}
 	if err := d.ensureColumn("media_items", "metadata_revision", `INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	if err := d.ensureColumn("danmaku_bindings", "episode_offset", `INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return err
 	}
 	if err := d.ensureColumn("media_items", "user_id", `INTEGER NOT NULL DEFAULT 1`); err != nil {

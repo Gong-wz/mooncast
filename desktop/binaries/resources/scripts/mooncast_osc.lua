@@ -68,6 +68,9 @@ local state = {
     draggingDmSlider = nil,
     dmCursor = 1,
     dmLastPos = -1,
+    dmAnchorPos = -1,
+    dmAnchorWall = 0,
+    dmLastRenderSig = "",
     dmFile = "",
     dmTimer = nil,
     drawerScroll = 0,
@@ -435,6 +438,9 @@ end
 local function dm_clear_overlay()
     state.dmActive = {}
     state.dmLastPos = -1
+    state.dmAnchorPos = -1
+    state.dmAnchorWall = 0
+    state.dmLastRenderSig = ""
     dm_overlay.data = ""
     dm_overlay:update()
 end
@@ -459,8 +465,42 @@ local function render_danmaku()
     local pos = mp.get_property_number("time-pos", -1)
     if not pos or pos < 0 then return end
     local offset = (type(state.dmMeta) == "table" and tonumber(state.dmMeta.offset_sec)) or 0
-    local t = pos - offset
+    local raw_t = pos - offset
     local paused = mp.get_property_bool("pause", false)
+    local play_rate = clamp(mp.get_property_number("speed", 1.0) or 1.0, 0.5, 2.5)
+    local now_wall = mp.get_time()
+
+    -- 单调墙钟平滑插值：彻底消除 24/25fps 视频 time-pos 阶梯跳变导致的 40Hz 拍频抖动，实现 60fps 丝滑滚动
+    local t = raw_t
+    if paused or state.dmAnchorPos < 0 then
+        state.dmAnchorPos = raw_t
+        state.dmAnchorWall = now_wall
+        t = raw_t
+    else
+        local pred = state.dmAnchorPos + (now_wall - state.dmAnchorWall) * play_rate
+        if math.abs(raw_t - pred) > 0.14 then
+            state.dmAnchorPos = raw_t
+            state.dmAnchorWall = now_wall
+            t = raw_t
+        else
+            t = pred
+        end
+    end
+
+    -- 暂停且参数/时间/窗口尺寸无变化时跳过重绘，零空转 CPU/GPU 消耗
+    local render_sig = string.format(
+        "%d|%.3f|%dx%d|%.2f|%.2f|%.2f|%.2f|%d",
+        paused and 1 or 0, t, osd_w, osd_h,
+        state.dmPrefs.font_scale or 1.0,
+        state.dmPrefs.speed or 1.0,
+        state.dmPrefs.opacity or 0.8,
+        state.dmPrefs.area or 0.5,
+        #state.dmActive
+    )
+    if paused and render_sig == state.dmLastRenderSig then
+        return
+    end
+    state.dmLastRenderSig = render_sig
 
     -- Seek > 2.5s or rewind > 0.3s -> clear active danmaku immediately
     if state.dmLastPos < 0 or math.abs(t - state.dmLastPos) > 2.5 or t < state.dmLastPos - 0.3 then
@@ -479,7 +519,6 @@ local function render_danmaku()
 
     if not paused then
         local speed_mul = clamp(state.dmPrefs.speed or 1.0, 0.5, 2.0)
-        local play_rate = clamp(mp.get_property_number("speed", 1.0) or 1.0, 0.5, 2.5)
         local scroll_dur = 8.4 / (speed_mul * play_rate)
         local fixed_dur = 4.2 / play_rate
 
@@ -490,7 +529,7 @@ local function render_danmaku()
             state.dmCursor = state.dmCursor + 1
 
             local txt = tostring(it[4] or "")
-            if (t - it_t) <= 1.8 and #state.dmActive < 56 and txt ~= "" then
+            if (t - it_t) <= 1.8 and #state.dmActive < 48 and txt ~= "" then
                 local mode = (it[2] == 4 or it[2] == 5) and it[2] or 1
                 local tw = dm_estimate_width(txt, font_px)
                 local chosen = -1
@@ -578,10 +617,10 @@ local function render_danmaku()
                 local y = top_pad + cm.lane * line_h
                 if y + line_h <= top_pad + area_h + line_h * 0.35 then
                     local align = (cm.mode == 1) and 7 or 8
-                    local draw_x = (cm.mode == 1) and math.floor(x) or math.floor(osd_w / 2)
+                    local draw_x = (cm.mode == 1) and x or (osd_w / 2)
                     table.insert(lines, string.format(
-                        "{\\an%d\\pos(%d,%d)\\fn%s\\fs%d\\b1\\bord%.1f\\shad0\\1c&H%s&\\3c&H000000&\\1a&H%s&\\3a&H%s&}%s",
-                        align, draw_x, math.floor(y), UI_FONT, font_px, bord, cm.bgr, alpha_hex, alpha_hex, cm.text
+                        "{\\an%d\\pos(%.1f,%.1f)\\fn%s\\fs%d\\b1\\bord%.1f\\shad0\\1c&H%s&\\3c&H000000&\\1a&H%s&\\3a&H%s&}%s",
+                        align, draw_x, y, UI_FONT, font_px, bord, cm.bgr, alpha_hex, alpha_hex, cm.text
                     ))
                 end
             end
@@ -599,7 +638,7 @@ local function sync_danmaku_timer()
     local should_run = (state.dmPrefs.enabled == true) and (#state.dmItems > 0)
     if should_run then
         if not state.dmTimer then
-            state.dmTimer = mp.add_periodic_timer(0.025, function()
+            state.dmTimer = mp.add_periodic_timer(1 / 60, function()
                 local ok, err = pcall(render_danmaku)
                 if not ok then msg.error("danmaku render error: " .. tostring(err)) end
             end)
@@ -824,6 +863,51 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
         end)
     else
         -- Switch Danmaku source list
+        -- 集数校准条（-1集 / 第N集 / +1集，校准一次自动记住偏移）
+        if type(state.dmMeta) == "table" and state.dmMeta.provider and state.dmMeta.external_id and (tonumber(state.dmMeta.episode_num) or 0) > 0 then
+            local cur_ep = tonumber(state.dmMeta.episode_num) or 1
+            local ep_off = tonumber(state.dmMeta.episode_offset) or 0
+            local off_s = ""
+            if ep_off > 0 then off_s = string.format(" (+%d)", ep_off)
+            elseif ep_off < 0 then off_s = string.format(" (%d)", ep_off) end
+            draw_rect(ass, px + S(14), cy, pw - S(28), S(26), C.PILL_BG, "E6", S(7))
+            draw_text(ass, px + S(22), cy + S(13), 4, 11, C.SOFT_WHITE, string.format("集数校准：第%d集%s", cur_ep, off_s), false)
+            local btn_w = S(42)
+            local p_x2 = px + pw - S(18)
+            local p_x1 = p_x2 - btn_w
+            local m_x2 = p_x1 - S(6)
+            local m_x1 = m_x2 - btn_w
+            local hov_m = is_hovered(m_x1, cy + S(2), m_x2, cy + S(24))
+            draw_rect(ass, m_x1, cy + S(2), btn_w, S(22), C.PILL_BG, hov_m and "B0" or "D8", S(5))
+            draw_text(ass, (m_x1 + m_x2) / 2, cy + S(13), 5, 10, (cur_ep > 1) and C.WHITE or C.MUTED, "-1集", true)
+            if cur_ep > 1 then
+                add_hitbox("dm_ep_dec", m_x1, cy + S(2), m_x2, cy + S(24), function()
+                    local raw = utils.format_json({
+                        provider = state.dmMeta.provider,
+                        external_id = state.dmMeta.external_id,
+                        title = state.dmMeta.title or "",
+                        year = tonumber(state.dmMeta.year) or 0,
+                        episode_override = cur_ep - 1,
+                    })
+                    if raw then mp.commandv("script-message", "mc-action", "set_danmaku_episode", raw) end
+                end)
+            end
+            local hov_p = is_hovered(p_x1, cy + S(2), p_x2, cy + S(24))
+            draw_rect(ass, p_x1, cy + S(2), btn_w, S(22), C.BLUE, hov_p and "00" or "20", S(5))
+            draw_text(ass, (p_x1 + p_x2) / 2, cy + S(13), 5, 10, C.WHITE, "+1集", true)
+            add_hitbox("dm_ep_inc", p_x1, cy + S(2), p_x2, cy + S(24), function()
+                local raw = utils.format_json({
+                    provider = state.dmMeta.provider,
+                    external_id = state.dmMeta.external_id,
+                    title = state.dmMeta.title or "",
+                    year = tonumber(state.dmMeta.year) or 0,
+                    episode_override = cur_ep + 1,
+                })
+                if raw then mp.commandv("script-message", "mc-action", "set_danmaku_episode", raw) end
+            end)
+            cy = cy + S(32)
+        end
+
         local has_bound = (type(state.dmMeta) == "table" and state.dmMeta.bound == true)
         if has_bound then
             local bx1, bx2 = px + S(14), px + pw - S(14)

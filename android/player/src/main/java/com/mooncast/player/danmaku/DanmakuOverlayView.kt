@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.Choreographer
 import android.view.View
@@ -48,7 +49,15 @@ class DanmakuOverlayView @JvmOverloads constructor(
     private val active = ArrayList<ActiveItem>(48)
     private var cursor: Int = 0
     private var lastVideoTimeSec: Float = -1f
+    private var anchorVideoSec: Float = -1f
+    private var anchorWallSec: Double = 0.0
     private var running: Boolean = false
+    private val pausedWakeRunnable = Runnable {
+        if (running) {
+            invalidate()
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
 
     private val density = resources.displayMetrics.density
     private val laneHGapPx = 12f * density
@@ -110,16 +119,19 @@ class DanmakuOverlayView @JvmOverloads constructor(
         active.clear()
         cursor = 0
         lastVideoTimeSec = -1f
+        anchorVideoSec = -1f
         invalidate()
     }
 
     private fun syncRunningState() {
-        val shouldRun = isAttachedToWindow && prefs.enabled && positionProvider != null
+        val shouldRun = isAttachedToWindow && prefs.enabled && items.isNotEmpty() && positionProvider != null
         if (shouldRun && !running) {
             running = true
+            removeCallbacks(pausedWakeRunnable)
             Choreographer.getInstance().postFrameCallback(this)
         } else if (!shouldRun && running) {
             running = false
+            removeCallbacks(pausedWakeRunnable)
             Choreographer.getInstance().removeFrameCallback(this)
         }
     }
@@ -131,14 +143,23 @@ class DanmakuOverlayView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         running = false
+        removeCallbacks(pausedWakeRunnable)
         Choreographer.getInstance().removeFrameCallback(this)
         super.onDetachedFromWindow()
     }
 
     override fun doFrame(frameTimeNanos: Long) {
         if (!running) return
-        invalidate()
-        Choreographer.getInstance().postFrameCallback(this)
+        val isPlaying = playingProvider?.invoke() ?: false
+        if (isPlaying) {
+            invalidate()
+            Choreographer.getInstance().postFrameCallback(this)
+        } else {
+            // 暂停时停止 60/120Hz 空转重绘，降频为 250ms 轻量轮询等待恢复播放，显著降低高刷屏耗电
+            anchorVideoSec = -1f
+            removeCallbacks(pausedWakeRunnable)
+            postDelayed(pausedWakeRunnable, 250L)
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -152,8 +173,26 @@ class DanmakuOverlayView @JvmOverloads constructor(
             return
         }
         val posMs = positionProvider?.invoke() ?: return
-        val t = (posMs / 1000f) - offsetSec
+        val rawT = (posMs / 1000f) - offsetSec
         val isPlaying = playingProvider?.invoke() ?: false
+        val playRate = (speedProvider?.invoke() ?: 1.0f).coerceIn(0.5f, 2.5f)
+        val nowWall = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0
+
+        // 单调墙钟平滑插值：彻底消除 MPV 内核 24/25fps time-pos 步进卡顿，EXO/MPV 均可跑满 60/120fps
+        val t = if (!isPlaying || anchorVideoSec < 0f) {
+            anchorVideoSec = rawT
+            anchorWallSec = nowWall
+            rawT
+        } else {
+            val pred = anchorVideoSec + ((nowWall - anchorWallSec) * playRate).toFloat()
+            if (abs(rawT - pred) > 0.14f) {
+                anchorVideoSec = rawT
+                anchorWallSec = nowWall
+                rawT
+            } else {
+                pred
+            }
+        }
 
         // Seek > 2.5s 或回退 > 0.3s 立即清屏重定位，杜绝糊脸
         if (lastVideoTimeSec < 0f || abs(t - lastVideoTimeSec) > 2.5f || t < lastVideoTimeSec - 0.3f) {
@@ -176,7 +215,6 @@ class DanmakuOverlayView @JvmOverloads constructor(
         strokePaint.color = Color.argb((alphaInt * 0.82f).roundToInt(), 0, 0, 0)
 
         if (isPlaying) {
-            val playRate = (speedProvider?.invoke() ?: 1.0f).coerceIn(0.5f, 2.5f)
             val scrollDur = 8.2f / (prefs.speed * playRate)
             val fixedDur = 4.2f / playRate
 
