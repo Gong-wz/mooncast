@@ -208,9 +208,11 @@ object DanmakuSettingsSheet {
             val seek = SeekBar(activity).apply {
                 max = steps
                 progress = ((getVal() - minVal) / step).roundToInt().coerceIn(0, steps)
-                progressTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
-                thumbTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
-                progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#CBD5E1"))
+                runCatching {
+                    progressTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+                    thumbTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+                    progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#CBD5E1"))
+                }
             }
             seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {

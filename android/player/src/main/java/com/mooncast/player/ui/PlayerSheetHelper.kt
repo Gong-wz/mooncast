@@ -36,8 +36,6 @@ fun Activity.showPlayerCard(content: View): Dialog {
         maxHeightPx = maxH
         isFillViewport = false
         overScrollMode = View.OVER_SCROLL_NEVER
-        isVerticalScrollBarEnabled = true
-        isScrollbarFadingEnabled = false
         addView(
             content,
             ViewGroup.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
