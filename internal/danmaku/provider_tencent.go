@@ -178,8 +178,8 @@ func (p *tencentProvider) ListEpisodes(ctx context.Context, cand AnimeCandidate)
 		}
 		return ListKan360Episodes(ctx, p.hc, catID, enID, site)
 	}
-	// 如果已带分集且看起来完整（或为单集电影），直接返回；多集电影（常混有片花）与短列表剧集调腾讯 PageServer 拉带时长的全量正片
-	if len(cand.Episodes) > 0 && ((cand.MediaType == "movie" && len(cand.Episodes) == 1) || len(cand.Episodes) >= 20) {
+	// 电影仅当单条正片时直接复用，其余多集长番一律调腾讯 PageServer 拉全量正片（避免 search 只返回前 20 集）
+	if len(cand.Episodes) == 1 && cand.MediaType == "movie" {
 		return cand.Episodes, nil
 	}
 	full, err := p.fetchCoverEpisodes(ctx, cand.ExternalID)
@@ -304,7 +304,7 @@ func (p *tencentProvider) fetchCoverEpisodes(ctx context.Context, cid string) ([
 	}
 	extractFrom(first)
 
-	// 若存在分集 tabs（如 1-30 / 31-60 / 61-90），拉取前 5 个 tab 覆盖最多 150 集
+	// 若存在分集 tabs（如 1-30 / 31-60 ...），拉取前 15 个 tab 覆盖最多约 450 集
 	var tabs []struct {
 		PageContext string `json:"page_context"`
 	}
@@ -322,7 +322,7 @@ func (p *tencentProvider) fetchCoverEpisodes(ctx context.Context, cid string) ([
 		}
 	}
 	for i, tab := range tabs {
-		if i == 0 || i >= 5 || strings.TrimSpace(tab.PageContext) == "" {
+		if i == 0 || i >= 15 || strings.TrimSpace(tab.PageContext) == "" {
 			continue
 		}
 		if ctx.Err() != nil {

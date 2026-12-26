@@ -114,49 +114,63 @@ func (p *mangoProvider) ListEpisodes(ctx context.Context, cand AnimeCandidate) (
 	if cid == "" {
 		return nil, nil
 	}
-	u := fmt.Sprintf("https://pcweb.api.mgtv.com/episode/list?collection_id=%s&page=1&size=100&_support=10000000", url.QueryEscape(cid))
-	st, _, body, err := httpGetBytes(ctx, p.hc, u, map[string]string{"Accept": "application/json"}, 4<<20)
-	if err != nil || st != http.StatusOK {
-		return nil, err
-	}
-	var res struct {
-		Data struct {
-			List []struct {
-				VideoID string `json:"video_id"`
-				T1      string `json:"t1"`
-				T2      string `json:"t2"`
-				Time    string `json:"time"`
-				IsIntact string `json:"isIntact"`
-				URL     string `json:"url"`
-			} `json:"list"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, err
-	}
 	var out []EpisodeCandidate
-	for idx, it := range res.Data.List {
-		if it.VideoID == "" {
-			continue
+	for page := 1; page <= 5; page++ {
+		if ctx.Err() != nil {
+			break
 		}
-		if it.IsIntact != "" && it.IsIntact != "1" {
-			continue
+		u := fmt.Sprintf("https://pcweb.api.mgtv.com/episode/list?collection_id=%s&page=%d&size=100&_support=10000000", url.QueryEscape(cid), page)
+		st, _, body, err := httpGetBytes(ctx, p.hc, u, map[string]string{"Accept": "application/json"}, 4<<20)
+		if err != nil || st != http.StatusOK {
+			if page == 1 {
+				return nil, err
+			}
+			break
 		}
-		epNum, _ := strconv.Atoi(strings.TrimSpace(it.T1))
-		if epNum <= 0 {
-			epNum = extractEpisodeNumber(it.T1 + " " + it.T2)
+		var res struct {
+			Data struct {
+				List []struct {
+					VideoID  string `json:"video_id"`
+					T1       string `json:"t1"`
+					T2       string `json:"t2"`
+					Time     string `json:"time"`
+					IsIntact string `json:"isIntact"`
+					URL      string `json:"url"`
+				} `json:"list"`
+			} `json:"data"`
 		}
-		if epNum <= 0 {
-			epNum = idx + 1
+		if err := json.Unmarshal(body, &res); err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			break
 		}
-		playURL := fmt.Sprintf("https://www.mgtv.com/b/%s/%s.html", cid, it.VideoID)
-		out = append(out, EpisodeCandidate{
-			EpisodeNum:  epNum,
-			Title:       strings.TrimSpace(it.T2),
-			EpisodeID:   playURL,
-			PlayURL:     playURL,
-			DurationSec: parseColonTimeSec(it.Time),
-		})
+		for idx, it := range res.Data.List {
+			if it.VideoID == "" {
+				continue
+			}
+			if it.IsIntact != "" && it.IsIntact != "1" {
+				continue
+			}
+			epNum, _ := strconv.Atoi(strings.TrimSpace(it.T1))
+			if epNum <= 0 {
+				epNum = extractEpisodeNumber(it.T1 + " " + it.T2)
+			}
+			if epNum <= 0 {
+				epNum = (page-1)*100 + idx + 1
+			}
+			playURL := fmt.Sprintf("https://www.mgtv.com/b/%s/%s.html", cid, it.VideoID)
+			out = append(out, EpisodeCandidate{
+				EpisodeNum:  epNum,
+				Title:       strings.TrimSpace(it.T2),
+				EpisodeID:   playURL,
+				PlayURL:     playURL,
+				DurationSec: parseColonTimeSec(it.Time),
+			})
+		}
+		if len(res.Data.List) < 100 {
+			break
+		}
 	}
 	return out, nil
 }

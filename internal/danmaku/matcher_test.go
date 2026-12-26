@@ -51,14 +51,18 @@ func TestParseMatchQueryAndAntiMismatch(t *testing.T) {
 		t.Fatalf("expected 庆余年第二季 accepted, got sc=%d rej=%s", sc, rej)
 	}
 
-	// 3. 真人剧《三体》(2023) 必须拒绝动画版《三体》
+	// 3. 真人剧《三体》(2023 · 45分钟) 得分必须严格压过动画版《三体》
 	pq3Body := ParseMatchQuery(MatchRequest{
-		Title: "三体", FileName: "三体.Three-Body.2023.S01E05.4K.mkv", MediaType: "tv", Year: 2023,
+		Title: "三体", FileName: "三体.Three-Body.2023.S01E05.4K.mkv", MediaType: "tv", Year: 2023, DurationSec: 2700,
 	})
-	if _, rej := ScoreCandidate(pq3Body, AnimeCandidate{
+	liveScore, liveRej := ScoreCandidate(pq3Body, AnimeCandidate{
+		Provider: "tencent", Title: "三体", MediaType: "tv", Year: 2023, EpisodeCount: 30,
+	})
+	animeScore, animeRej := ScoreCandidate(pq3Body, AnimeCandidate{
 		Provider: "bilibili", Title: "三体", MediaType: "anime", Year: 2022, Channel: "国创",
-	}); rej == "" {
-		t.Fatal("expected anime 三体 rejected for live-action tv 三体")
+	})
+	if liveRej != "" || (animeRej == "" && animeScore >= liveScore) {
+		t.Fatalf("expected live-action tv 三体 (sc=%d,rej=%s) to strictly beat anime 三体 (sc=%d,rej=%s)", liveScore, liveRej, animeScore, animeRej)
 	}
 
 	// 4. 爱奇艺片花必须一票否决
@@ -67,6 +71,34 @@ func TestParseMatchQueryAndAntiMismatch(t *testing.T) {
 		Provider: "iqiyi", Title: "强哥强被捕入狱 #狂飙", Channel: "片花",
 	}); rej == "" {
 		t.Fatal("expected 片花 rejected")
+	}
+
+	// 5. 列表序号(Episode=32) 与 文件名显式集数(S01E206) 冲突时，必须以文件名为准
+	pqEpOverride := ParseMatchQuery(MatchRequest{
+		Title:       "凡人修仙传",
+		FileName:    "S01E206.2160p.WEB-DL.H264.AAC.mp4",
+		MediaType:   "tv",
+		Episode:     32,
+		DurationSec: 1261,
+	})
+	if pqEpOverride.Episode != 206 {
+		t.Fatalf("expected filename S01E206 to override playlist index 32, got episode=%d", pqEpOverride.Episode)
+	}
+
+	// 6. 客户端传 media_type=tv 播动漫（如 凡人修仙传 21分钟 E206）时，必须保留 B站 anime 且得分高于 30集真人剧
+	biliSc, biliRej := ScoreCandidate(pqEpOverride, AnimeCandidate{
+		Provider: "bilibili", Title: "凡人修仙传", MediaType: "anime", Year: 2020, EpisodeCount: 329,
+	})
+	tvSc, tvRej := ScoreCandidate(pqEpOverride, AnimeCandidate{
+		Provider: "youku", Title: "凡人修仙传", MediaType: "tv", Year: 2025, EpisodeCount: 30,
+	})
+	if biliRej != "" || biliSc <= tvSc {
+		t.Fatalf("expected bilibili anime (sc=%d,rej=%s) to beat 30-ep tv (sc=%d,rej=%s)", biliSc, biliRej, tvSc, tvRej)
+	}
+
+	// 7. 手动搜索类型过滤：tv 模式下必须允许 anime 候选出现
+	if !manualSearchTypeAllowed("tv", "anime") {
+		t.Fatal("expected manualSearchTypeAllowed(\"tv\", \"anime\") == true")
 	}
 }
 
@@ -88,6 +120,16 @@ func TestValidateCommentStream_DurationAndPeakShare(t *testing.T) {
 	}
 	if _, ok, reason := ValidateCommentStream(goodItems, pqMovie, 7200); !ok {
 		t.Fatalf("expected full movie stream accepted, rejected=%s", reason)
+	}
+
+	// 21 分钟动漫 (1261s) 错配到 45 分钟真人剧弹幕 (P95 ≈ 2600s) 必须拒绝
+	longDramaItems := make([]Comment, 200)
+	for i := range longDramaItems {
+		longDramaItems[i] = Comment{TimeSec: float64(i * 13), Mode: ModeScroll, Color: DefaultColorRGB, Text: "drama"}
+	}
+	pqAnime := ParsedQuery{MediaType: "tv", Episode: 206, DurationSec: 1261}
+	if _, ok, reason := ValidateCommentStream(longDramaItems, pqAnime, 1261); ok {
+		t.Fatalf("expected 45m drama stream rejected for 21m anime, reason=%s", reason)
 	}
 }
 

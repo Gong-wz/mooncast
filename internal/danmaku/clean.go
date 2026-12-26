@@ -45,6 +45,7 @@ type ParsedQuery struct {
 	Year        int
 	Season      int
 	Episode     int
+	DurationSec float64
 	IsSpecial   bool // 用户本身在看花絮/预告
 }
 
@@ -57,11 +58,12 @@ func ParseMatchQuery(req MatchRequest) ParsedQuery {
 		combined = rawFile
 	}
 	pq := ParsedQuery{
-		RawTitle:  combined,
-		MediaType: normalizeMediaType(req.MediaType),
-		Year:      req.Year,
-		Season:    req.Season,
-		Episode:   req.Episode,
+		RawTitle:    combined,
+		MediaType:   normalizeMediaType(req.MediaType),
+		Year:        req.Year,
+		Season:      req.Season,
+		Episode:     req.Episode,
+		DurationSec: req.DurationSec,
 	}
 
 	// 1. 提取年份（优先入参，其次标题，再次文件名）
@@ -72,7 +74,7 @@ func ParseMatchQuery(req MatchRequest) ParsedQuery {
 		pq.Year = extractYear(rawFile)
 	}
 
-	// 2. 提取季号与集号
+	// 2. 提取季号与集号：文件名显式包含 SxxEyy / 第N集 / EPxx 时优先于列表序号（避免如第175~206集目录里 P32 被 req.Episode=32 覆盖）
 	if rawFile != "" {
 		if m := reSeasonEp.FindStringSubmatch(rawFile); len(m) >= 3 {
 			if pq.Season <= 0 {
@@ -80,11 +82,11 @@ func ParseMatchQuery(req MatchRequest) ParsedQuery {
 					pq.Season = s
 				}
 			}
-			if pq.Episode <= 0 {
-				if e, err := strconv.Atoi(m[2]); err == nil && e > 0 {
-					pq.Episode = e
-				}
+			if e, err := strconv.Atoi(m[2]); err == nil && e > 0 {
+				pq.Episode = e
 			}
+		} else if e := extractEpisodeNumber(rawFile); e > 0 {
+			pq.Episode = e
 		}
 	}
 	if pq.Season <= 0 {
@@ -96,8 +98,6 @@ func ParseMatchQuery(req MatchRequest) ParsedQuery {
 	}
 	if pq.Episode <= 0 {
 		if e := extractEpisodeNumber(rawTitle); e > 0 {
-			pq.Episode = e
-		} else if e := extractEpisodeNumber(rawFile); e > 0 {
 			pq.Episode = e
 		}
 	}

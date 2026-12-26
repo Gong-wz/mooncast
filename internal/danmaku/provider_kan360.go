@@ -259,8 +259,8 @@ func ListKan360Episodes(ctx context.Context, hc *http.Client, catID, enID, site 
 	}
 
 	maxTotal := total
-	if maxTotal > 300 {
-		maxTotal = 300
+	if maxTotal > 1200 {
+		maxTotal = 1200
 	}
 	const batchSize = 200
 	var out []EpisodeCandidate

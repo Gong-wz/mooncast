@@ -118,46 +118,60 @@ func (p *youkuProvider) ListEpisodes(ctx context.Context, cand AnimeCandidate) (
 	if showID == "" {
 		return nil, nil
 	}
-	u := fmt.Sprintf("https://openapi.youku.com/v2/shows/videos.json?client_id=53e6cc67237fc59a&package=com.huawei.hwvplayer.youku&ext=show&show_id=%s&page=1&count=100",
-		url.QueryEscape(showID))
-	st, _, body, err := httpGetBytes(ctx, p.hc, u, map[string]string{"Accept": "application/json"}, 4<<20)
-	if err != nil || st != http.StatusOK {
-		return nil, err
-	}
-	var res struct {
-		Videos []struct {
-			ID       string          `json:"id"`
-			Title    string          `json:"title"`
-			Seq      json.RawMessage `json:"seq"`
-			Duration json.RawMessage `json:"duration"`
-			Category string          `json:"category"`
-			RcTitle  string          `json:"rc_title"`
-		} `json:"videos"`
-	}
-	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, err
-	}
 	var out []EpisodeCandidate
-	for idx, v := range res.Videos {
-		if v.ID == "" {
-			continue
+	for page := 1; page <= 5; page++ {
+		if ctx.Err() != nil {
+			break
 		}
-		epNum := parseFlexibleInt(v.Seq)
-		if epNum <= 0 {
-			epNum = extractEpisodeNumber(v.Title)
+		u := fmt.Sprintf("https://openapi.youku.com/v2/shows/videos.json?client_id=53e6cc67237fc59a&package=com.huawei.hwvplayer.youku&ext=show&show_id=%s&page=%d&count=100",
+			url.QueryEscape(showID), page)
+		st, _, body, err := httpGetBytes(ctx, p.hc, u, map[string]string{"Accept": "application/json"}, 4<<20)
+		if err != nil || st != http.StatusOK {
+			if page == 1 {
+				return nil, err
+			}
+			break
 		}
-		if epNum <= 0 {
-			epNum = idx + 1
+		var res struct {
+			Videos []struct {
+				ID       string          `json:"id"`
+				Title    string          `json:"title"`
+				Seq      json.RawMessage `json:"seq"`
+				Duration json.RawMessage `json:"duration"`
+				Category string          `json:"category"`
+				RcTitle  string          `json:"rc_title"`
+			} `json:"videos"`
 		}
-		dur := parseFlexibleInt(v.Duration)
-		playURL := fmt.Sprintf("https://v.youku.com/v_show/id_%s.html", v.ID)
-		out = append(out, EpisodeCandidate{
-			EpisodeNum:  epNum,
-			Title:       strings.TrimSpace(v.Title),
-			EpisodeID:   v.ID,
-			PlayURL:     playURL,
-			DurationSec: dur,
-		})
+		if err := json.Unmarshal(body, &res); err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			break
+		}
+		for idx, v := range res.Videos {
+			if v.ID == "" {
+				continue
+			}
+			epNum := parseFlexibleInt(v.Seq)
+			if epNum <= 0 {
+				epNum = extractEpisodeNumber(v.Title)
+			}
+			if epNum <= 0 {
+				epNum = (page-1)*100 + idx + 1
+			}
+			dur := parseFlexibleInt(v.Duration)
+			playURL := fmt.Sprintf("https://v.youku.com/v_show/id_%s.html", v.ID)
+			out = append(out, EpisodeCandidate{
+				EpisodeNum:  epNum,
+				Title:       strings.TrimSpace(v.Title),
+				EpisodeID:   v.ID,
+				PlayURL:     playURL,
+				DurationSec: dur,
+			})
+		}
+		if len(res.Videos) < 100 {
+			break
+		}
 	}
 	return out, nil
 }

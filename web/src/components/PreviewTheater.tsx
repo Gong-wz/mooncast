@@ -1088,6 +1088,7 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
           provider: cand.provider,
           external_id: cand.external_id,
           title: cand.title,
+          file_name: currentDanmakuContext.fileName,
           media_type: cand.media_type || currentDanmakuContext.mediaType,
           year: cand.year,
           season: currentDanmakuContext.season,
@@ -1114,6 +1115,7 @@ export const PreviewTheater: React.FC<PreviewTheaterProps> = ({
     },
     [
       currentDanmakuContext.episode,
+      currentDanmakuContext.fileName,
       currentDanmakuContext.mediaType,
       currentDanmakuContext.season,
       danmakuPrefs.enabled,

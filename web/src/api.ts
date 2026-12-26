@@ -676,6 +676,7 @@ export const api = {
     provider: string;
     external_id: string;
     title?: string;
+    file_name?: string;
     media_type?: string;
     year?: number;
     season?: number;

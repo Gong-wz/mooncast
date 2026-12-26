@@ -72,12 +72,31 @@ func ScoreCandidate(pq ParsedQuery, cand AnimeCandidate) (int, string) {
 		if candType == "movie" {
 			return -1, "type_mismatch(want_tv_got_movie)"
 		}
-		// 真人剧严格拒绝动漫版（如《三体》真人剧绝不配动画《三体》）
-		if candType == "anime" && !strings.Contains(pq.RawTitle, "动画") && !strings.Contains(pq.RawTitle, "动漫") {
-			return -1, "type_mismatch(want_live_tv_got_anime)"
-		}
-		if candType == "tv" {
-			score += 20
+		// 月映前端/客户端只有 movie / tv 两类，没有单独 anime 分类，因此播动漫时也会传 media_type=tv；
+		// 改用「片长 + 集数 + 标题信号」智能区分真人剧与动漫，不再一刀切误杀所有动漫。
+		isAnimeLikely := (pq.DurationSec > 0 && pq.DurationSec <= 1740) ||
+			pq.Episode > 60 ||
+			strings.Contains(pq.RawTitle, "动画") ||
+			strings.Contains(pq.RawTitle, "动漫")
+		if isAnimeLikely {
+			if candType == "anime" {
+				score += 28
+			} else if candType == "tv" {
+				score -= 15
+			}
+		} else if pq.DurationSec >= 2000 {
+			// 真人剧常规片长（>=33 分钟，如《三体》45 分钟）：真人剧明显加分、动漫显著降权
+			if candType == "tv" {
+				score += 28
+			} else if candType == "anime" {
+				score -= 35
+			}
+		} else {
+			if candType == "tv" {
+				score += 18
+			} else if candType == "anime" {
+				score += 10
+			}
 		}
 	} else if wantType == "anime" {
 		if candType == "anime" {
@@ -131,7 +150,7 @@ func ScoreCandidate(pq ParsedQuery, cand AnimeCandidate) (int, string) {
 	}
 
 	// 平台先验微调（动漫优先 B 站/腾讯，国产剧优先爱奇艺/腾讯/优酷/芒果）
-	if wantType == "anime" && cand.Provider == "bilibili" {
+	if cand.Provider == "bilibili" && (wantType == "anime" || (wantType == "tv" && ((pq.DurationSec > 0 && pq.DurationSec <= 1740) || pq.Episode > 60))) {
 		score += 12
 	}
 	if cand.EpisodeCount > 0 && pq.Episode > 0 && cand.EpisodeCount >= pq.Episode {
@@ -200,10 +219,20 @@ func PickTargetEpisode(episodes []EpisodeCandidate, pq ParsedQuery) (EpisodeCand
 		mainEps = episodes
 	}
 
-	// 电影默认取第一条正片（若多条则选时长最长的正片）
+	// 电影默认取第一条正片（跳过明显 <10 分钟的预告片，优先选时长最长的正片）
 	if pq.MediaType == "movie" || pq.Episode <= 0 {
-		best := mainEps[0]
-		for _, ep := range mainEps[1:] {
+		var longEps []EpisodeCandidate
+		for _, ep := range mainEps {
+			if ep.DurationSec <= 0 || ep.DurationSec >= 600 {
+				longEps = append(longEps, ep)
+			}
+		}
+		pool := mainEps
+		if len(longEps) > 0 {
+			pool = longEps
+		}
+		best := pool[0]
+		for _, ep := range pool[1:] {
 			if ep.DurationSec > best.DurationSec {
 				best = ep
 			}
@@ -252,8 +281,8 @@ func ValidateCommentStream(items []Comment, pq ParsedQuery, durationSec float64)
 		if (pq.MediaType == "movie" || durationSec >= 4800) && stats.P95Time < durationSec*0.45 {
 			return stats, false, fmt.Sprintf("movie_duration_too_short(p95=%.0fs,dur=%.0fs)", stats.P95Time, durationSec)
 		}
-		// 2. 常规单集剧（30~70分钟）：弹幕 P95 时间不能远超片长 1.65 倍（防把 2 小时电影错配给 45 分钟单集）
-		if pq.MediaType != "movie" && durationSec >= 1500 && durationSec <= 4200 && stats.P95Time > durationSec*1.65 {
+		// 2. 常规单集剧/动漫（10~70分钟）：弹幕 P95 时间不能远超片长 1.65 倍（防把 45 分钟真人剧错配给 21 分钟动漫，或把 2 小时电影错配给单集）
+		if pq.MediaType != "movie" && durationSec >= 600 && durationSec <= 4200 && stats.P95Time > durationSec*1.65 {
 			return stats, false, fmt.Sprintf("episode_duration_too_long(p95=%.0fs,dur=%.0fs)", stats.P95Time, durationSec)
 		}
 		// 3. 分布集中度校验（猫窝 dmQuality 强化版）：大量弹幕超过 65% 全挤在 10% 局部区间说明严重错位

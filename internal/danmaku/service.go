@@ -433,7 +433,7 @@ func (s *Service) SearchManual(ctx context.Context, keyword, mediaType string) [
 		if containsJunkKeyword(c.Title) || containsJunkKeyword(c.Channel) {
 			continue
 		}
-		if wantType != "" && c.MediaType != "" && c.MediaType != wantType {
+		if !manualSearchTypeAllowed(wantType, c.MediaType) {
 			continue
 		}
 		key := c.Provider + "|" + normalizeTitleCore(c.Title) + "|" + fmt.Sprintf("%d", c.Year)
@@ -501,6 +501,16 @@ func (s *Service) FetchByEpisode(ctx context.Context, provider, externalID, titl
 		},
 		Items: cleaned,
 	}, nil
+}
+
+func manualSearchTypeAllowed(wantType, candType string) bool {
+	if wantType == "" || candType == "" || candType == wantType {
+		return true
+	}
+	if wantType == "tv" {
+		return candType == "anime" || candType == "variety"
+	}
+	return false
 }
 
 func firstNonEmpty(vals ...string) string {

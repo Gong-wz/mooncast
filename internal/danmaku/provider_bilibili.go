@@ -84,8 +84,7 @@ func (p *bilibiliProvider) headers() map[string]string {
 }
 
 func (p *bilibiliProvider) Search(ctx context.Context, keyword string) ([]AnimeCandidate, error) {
-	hdr := p.headersWithCtx(ctx)
-	// 并发搜 B 站番剧 (media_bangumi) 与影视/电影/电视剧 (media_ft)
+	// 并发搜 B 站番剧 (media_bangumi) 与影视/电影/电视剧 (media_ft)；热路径直接发请求，仅遇到 -412 时刷新 buvid3 重试一次
 	searchTypes := []string{"media_bangumi", "media_ft"}
 	var (
 		mu  sync.Mutex
@@ -97,8 +96,8 @@ func (p *bilibiliProvider) Search(ctx context.Context, keyword string) ([]AnimeC
 		go func(st string) {
 			defer wg.Done()
 			u := "https://api.bilibili.com/x/web-interface/search/type?search_type=" + st + "&keyword=" + url.QueryEscape(keyword)
-			code, _, body, err := httpGetBytes(ctx, p.hc, u, hdr, 4<<20)
-			if err != nil || code != http.StatusOK {
+			code, _, body, err := httpGetBytes(ctx, p.hc, u, p.headers(), 4<<20)
+			if err != nil {
 				return
 			}
 			var res struct {
@@ -113,7 +112,16 @@ func (p *bilibiliProvider) Search(ctx context.Context, keyword string) ([]AnimeC
 					} `json:"result"`
 				} `json:"data"`
 			}
-			if json.Unmarshal(body, &res) != nil || res.Code != 0 {
+			if code == 412 || (code == http.StatusOK && json.Unmarshal(body, &res) == nil && res.Code == -412) {
+				p.ensureBuvid(ctx)
+				code, _, body, err = httpGetBytes(ctx, p.hc, u, p.headers(), 4<<20)
+				if err != nil || code != http.StatusOK {
+					return
+				}
+				if json.Unmarshal(body, &res) != nil || res.Code != 0 {
+					return
+				}
+			} else if code != http.StatusOK || json.Unmarshal(body, &res) != nil || res.Code != 0 {
 				return
 			}
 			var local []AnimeCandidate
@@ -224,12 +232,22 @@ func (p *bilibiliProvider) ListEpisodes(ctx context.Context, cand AnimeCandidate
 	if err := json.Unmarshal(body, &res); err != nil || res.Code != 0 {
 		return nil, err
 	}
+	hasRegularEp := false
+	for _, ep := range res.Result.Episodes {
+		if ep.Duration >= 180000 {
+			hasRegularEp = true
+			break
+		}
+	}
 	var out []EpisodeCandidate
 	for idx, ep := range res.Result.Episodes {
 		if ep.CID <= 0 {
 			continue
 		}
 		if strings.Contains(ep.Badge, "预告") {
+			continue
+		}
+		if hasRegularEp && ep.Duration > 0 && ep.Duration < 120000 {
 			continue
 		}
 		epNum, _ := strconv.Atoi(strings.TrimSpace(ep.Title))

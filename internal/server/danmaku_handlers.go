@@ -212,6 +212,7 @@ func (h *Handler) bindDanmaku(w http.ResponseWriter, r *http.Request) {
 		Provider    string  `json:"provider"`
 		ExternalID  string  `json:"external_id"`
 		Title       string  `json:"title"`
+		FileName    string  `json:"file_name"`
 		MediaType   string  `json:"media_type"`
 		Year        int     `json:"year"`
 		Season      int     `json:"season"`
@@ -250,6 +251,7 @@ func (h *Handler) bindDanmaku(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := svc.Match(r.Context(), danmaku.MatchRequest{
 		Title:          strings.TrimSpace(body.Title),
+		FileName:       strings.TrimSpace(body.FileName),
 		MediaType:      strings.TrimSpace(body.MediaType),
 		Year:           body.Year,
 		Season:         body.Season,
