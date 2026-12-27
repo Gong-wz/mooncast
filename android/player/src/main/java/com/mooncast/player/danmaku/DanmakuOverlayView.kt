@@ -51,6 +51,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
     private var lastVideoTimeSec: Float = -1f
     private var anchorVideoSec: Float = -1f
     private var anchorWallSec: Double = 0.0
+    private var nextLane: Int = 0
     private var running: Boolean = false
     private val pausedWakeRunnable = Runnable {
         if (running) {
@@ -120,6 +121,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
         cursor = 0
         lastVideoTimeSec = -1f
         anchorVideoSec = -1f
+        nextLane = 0
         invalidate()
     }
 
@@ -197,6 +199,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
         // Seek > 2.5s 或回退 > 0.3s 立即清屏重定位，杜绝糊脸
         if (lastVideoTimeSec < 0f || abs(t - lastVideoTimeSec) > 2.5f || t < lastVideoTimeSec - 0.3f) {
             active.clear()
+            nextLane = 0
             cursor = DanmakuCompactParser.binarySearchFirst(list, max(0f, t - 0.1f))
         }
         lastVideoTimeSec = t
@@ -205,7 +208,8 @@ class DanmakuOverlayView @JvmOverloads constructor(
         val fontSizePx = (baseFontPx * prefs.fontScale).coerceAtLeast(11f * density)
         val lineHeight = fontSizePx * 1.32f
         val topPad = max(6f * density, h * 0.02f)
-        val areaHeight = max(lineHeight, (h - topPad * 2f) * prefs.area)
+        val effArea = if (prefs.area >= 0.95f) 0.92f else prefs.area
+        val areaHeight = max(lineHeight, (h - topPad * 2f) * effArea)
         val laneCount = max(1, (areaHeight / lineHeight).toInt())
 
         val alphaInt = (prefs.opacity.coerceIn(0.2f, 1.0f) * 255f).roundToInt()
@@ -293,7 +297,9 @@ class DanmakuOverlayView @JvmOverloads constructor(
     ): Int {
         if (mode == 1) {
             val newSpeed = (viewWidth + textWidth) / scrollDur
-            for (lane in 0 until laneCount) {
+            val startLane = nextLane % laneCount
+            for (off in 0 until laneCount) {
+                val lane = (startLane + off) % laneCount
                 var blocked = false
                 for (i in active.size - 1 downTo 0) {
                     val other = active[i]
@@ -315,7 +321,10 @@ class DanmakuOverlayView @JvmOverloads constructor(
                     }
                     break
                 }
-                if (!blocked) return lane
+                if (!blocked) {
+                    nextLane = (lane + 1) % laneCount
+                    return lane
+                }
             }
             return -1
         } else {

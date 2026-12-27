@@ -793,7 +793,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     openDetail(item.id);
                   }}
                   title="详情、选集与管理"
-                  className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md text-white flex items-center justify-center opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity cursor-pointer z-10"
+                  className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md text-white flex items-center justify-center opacity-100 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer z-10"
                 >
                   <MoreHorizontal className="w-4 h-4" />
                 </button>

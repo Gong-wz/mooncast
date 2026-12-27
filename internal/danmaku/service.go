@@ -133,7 +133,7 @@ func (s *Service) fetchBound(ctx context.Context, pq ParsedQuery, req MatchReque
 		return &MatchResponse{
 			Matched:     false,
 			EmptyKind:   "failed",
-			EmptyReason: "未能获取已绑定源的分集列表",
+			EmptyReason: "该平台暂无此片正片分集，无法加载弹幕",
 			Items:       []Comment{},
 		}
 	}

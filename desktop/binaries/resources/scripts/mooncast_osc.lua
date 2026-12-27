@@ -71,6 +71,12 @@ local state = {
     dmAnchorPos = -1,
     dmAnchorWall = 0,
     dmLastRenderSig = "",
+    dmNextLane = 0,
+    dmEpPickerOpen = false,
+    dmEpisodes = {},
+    dmEpisodesDone = false,
+    dmEpisodesKey = "",
+    dmEpPage = 1,
     dmFile = "",
     dmTimer = nil,
     drawerScroll = 0,
@@ -441,6 +447,7 @@ local function dm_clear_overlay()
     state.dmAnchorPos = -1
     state.dmAnchorWall = 0
     state.dmLastRenderSig = ""
+    state.dmNextLane = 0
     dm_overlay.data = ""
     dm_overlay:update()
 end
@@ -505,6 +512,7 @@ local function render_danmaku()
     -- Seek > 2.5s or rewind > 0.3s -> clear active danmaku immediately
     if state.dmLastPos < 0 or math.abs(t - state.dmLastPos) > 2.5 or t < state.dmLastPos - 0.3 then
         state.dmActive = {}
+        state.dmNextLane = 0
         state.dmCursor = dm_binary_search(state.dmItems, math.max(0, t - 0.1))
     end
     state.dmLastPos = t
@@ -513,7 +521,9 @@ local function render_danmaku()
     local font_px = math.max(14, math.floor(base_font * (state.dmPrefs.font_scale or 1.0) + 0.5))
     local line_h = math.floor(font_px * 1.32 + 0.5)
     local top_pad = math.max(10, math.floor(osd_h * 0.02))
-    local area_h = math.max(line_h, math.floor((osd_h - top_pad * 2) * (state.dmPrefs.area or 0.5)))
+    local raw_area = state.dmPrefs.area or 0.5
+    local eff_area = (raw_area >= 0.95) and 0.92 or raw_area
+    local area_h = math.max(line_h, math.floor((osd_h - top_pad * 2) * eff_area))
     local lane_count = math.max(1, math.floor(area_h / line_h))
     local h_gap = math.max(16, math.floor(font_px * 0.7))
 
@@ -536,7 +546,9 @@ local function render_danmaku()
 
                 if mode == 1 then
                     local new_spd = (osd_w + tw) / scroll_dur
-                    for lane = 0, lane_count - 1 do
+                    local start_lane = (state.dmNextLane or 0) % lane_count
+                    for off = 0, lane_count - 1 do
+                        local lane = (start_lane + off) % lane_count
                         local blocked = false
                         for i = #state.dmActive, 1, -1 do
                             local o = state.dmActive[i]
@@ -557,6 +569,7 @@ local function render_danmaku()
                         end
                         if not blocked then
                             chosen = lane
+                            state.dmNextLane = (lane + 1) % lane_count
                             break
                         end
                     end
@@ -681,7 +694,10 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
     local pw = S(340)
     local anchor = state.btnAnchors["danmaku"] or (osd_w - S(230))
     local px = clamp(anchor - pw / 2, S(14), osd_w - pw - S(14))
-    local ph = (state.dmTab == "switch") and S(348) or S(344)
+    local ph = S(344)
+    if state.dmTab == "switch" then
+        ph = state.dmEpPickerOpen and S(460) or S(360)
+    end
     local py = math.max(S(52), dock_y - ph - S(10))
     ph = math.min(ph, dock_y - py - S(8))
 
@@ -863,25 +879,29 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
         end)
     else
         -- Switch Danmaku source list
-        -- 集数校准条（-1集 / 第N集 / +1集，校准一次自动记住偏移）
+        -- 集数校准条（-1集 / 选集 / +1集，校准一次自动记住偏移）
         if type(state.dmMeta) == "table" and state.dmMeta.provider and state.dmMeta.external_id and (tonumber(state.dmMeta.episode_num) or 0) > 0 then
             local cur_ep = tonumber(state.dmMeta.episode_num) or 1
             local ep_off = tonumber(state.dmMeta.episode_offset) or 0
+            local ep_key = tostring(state.dmMeta.provider) .. ":" .. tostring(state.dmMeta.external_id)
             local off_s = ""
             if ep_off > 0 then off_s = string.format(" (+%d)", ep_off)
             elseif ep_off < 0 then off_s = string.format(" (%d)", ep_off) end
-            draw_rect(ass, px + S(14), cy, pw - S(28), S(26), C.PILL_BG, "E6", S(7))
-            draw_text(ass, px + S(22), cy + S(13), 4, 11, C.SOFT_WHITE, string.format("集数校准：第%d集%s", cur_ep, off_s), false)
-            local btn_w = S(42)
+            draw_card(ass, px + S(14), cy, pw - S(28), S(28), C.PILL_BG, "A8", S(7), "B8")
+            draw_text(ass, px + S(22), cy + S(14), 4, 11, C.WHITE, string.format("集数校准：第%d集%s", cur_ep, off_s), true)
+            local bw_pm = S(38)
+            local bw_pick = S(40)
             local p_x2 = px + pw - S(18)
-            local p_x1 = p_x2 - btn_w
-            local m_x2 = p_x1 - S(6)
-            local m_x1 = m_x2 - btn_w
-            local hov_m = is_hovered(m_x1, cy + S(2), m_x2, cy + S(24))
-            draw_rect(ass, m_x1, cy + S(2), btn_w, S(22), C.PILL_BG, hov_m and "B0" or "D8", S(5))
-            draw_text(ass, (m_x1 + m_x2) / 2, cy + S(13), 5, 10, (cur_ep > 1) and C.WHITE or C.MUTED, "-1集", true)
+            local p_x1 = p_x2 - bw_pm
+            local pk_x2 = p_x1 - S(4)
+            local pk_x1 = pk_x2 - bw_pick
+            local m_x2 = pk_x1 - S(4)
+            local m_x1 = m_x2 - bw_pm
+            local hov_m = is_hovered(m_x1, cy + S(3), m_x2, cy + S(25))
+            draw_rect(ass, m_x1, cy + S(3), bw_pm, S(22), C.PILL_BG, hov_m and "60" or "88", S(5))
+            draw_text(ass, (m_x1 + m_x2) / 2, cy + S(14), 5, 10, (cur_ep > 1) and C.WHITE or C.MUTED, "-1集", true)
             if cur_ep > 1 then
-                add_hitbox("dm_ep_dec", m_x1, cy + S(2), m_x2, cy + S(24), function()
+                add_hitbox("dm_ep_dec", m_x1, cy + S(3), m_x2, cy + S(25), function()
                     local raw = utils.format_json({
                         provider = state.dmMeta.provider,
                         external_id = state.dmMeta.external_id,
@@ -892,10 +912,29 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
                     if raw then mp.commandv("script-message", "mc-action", "set_danmaku_episode", raw) end
                 end)
             end
-            local hov_p = is_hovered(p_x1, cy + S(2), p_x2, cy + S(24))
-            draw_rect(ass, p_x1, cy + S(2), btn_w, S(22), C.BLUE, hov_p and "00" or "20", S(5))
-            draw_text(ass, (p_x1 + p_x2) / 2, cy + S(13), 5, 10, C.WHITE, "+1集", true)
-            add_hitbox("dm_ep_inc", p_x1, cy + S(2), p_x2, cy + S(24), function()
+            local hov_pk = is_hovered(pk_x1, cy + S(3), pk_x2, cy + S(25))
+            draw_rect(ass, pk_x1, cy + S(3), bw_pick, S(22), C.BLUE, (state.dmEpPickerOpen or hov_pk) and "00" or "18", S(5))
+            draw_text(ass, (pk_x1 + pk_x2) / 2, cy + S(14), 5, 10, C.WHITE, state.dmEpPickerOpen and "收起" or "选集", true)
+            add_hitbox("dm_ep_pick", pk_x1, cy + S(3), pk_x2, cy + S(25), function()
+                state.dmEpPickerOpen = not state.dmEpPickerOpen
+                if state.dmEpPickerOpen then
+                    state.dmEpPage = math.floor((cur_ep - 1) / 25) + 1
+                    if state.dmEpisodesKey ~= ep_key or not state.dmEpisodesDone then
+                        state.dmEpisodesDone = false
+                        state.dmEpisodesKey = ep_key
+                        local raw = utils.format_json({
+                            provider = state.dmMeta.provider,
+                            external_id = state.dmMeta.external_id,
+                        })
+                        if raw then mp.commandv("script-message", "mc-action", "list_danmaku_episodes", raw) end
+                    end
+                end
+                render()
+            end)
+            local hov_p = is_hovered(p_x1, cy + S(3), p_x2, cy + S(25))
+            draw_rect(ass, p_x1, cy + S(3), bw_pm, S(22), C.PILL_BG, hov_p and "60" or "88", S(5))
+            draw_text(ass, (p_x1 + p_x2) / 2, cy + S(14), 5, 10, C.WHITE, "+1集", true)
+            add_hitbox("dm_ep_inc", p_x1, cy + S(3), p_x2, cy + S(25), function()
                 local raw = utils.format_json({
                     provider = state.dmMeta.provider,
                     external_id = state.dmMeta.external_id,
@@ -906,6 +945,77 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
                 if raw then mp.commandv("script-message", "mc-action", "set_danmaku_episode", raw) end
             end)
             cy = cy + S(32)
+
+            if state.dmEpPickerOpen then
+                if not state.dmEpisodesDone or state.dmEpisodesKey ~= ep_key then
+                    draw_rect(ass, px + S(14), cy, pw - S(28), S(32), C.PILL_BG, "D0", S(7))
+                    draw_text(ass, px + pw / 2, cy + S(16), 5, 11, C.SOFT_WHITE, "正在加载该源分集…", false)
+                    cy = cy + S(36)
+                elseif #state.dmEpisodes == 0 then
+                    draw_rect(ass, px + S(14), cy, pw - S(28), S(32), C.PILL_BG, "D0", S(7))
+                    draw_text(ass, px + pw / 2, cy + S(16), 5, 11, C.MUTED, "暂无可选分集", false)
+                    cy = cy + S(36)
+                else
+                    local cols = 5
+                    local per_page = 25
+                    local total_eps = #state.dmEpisodes
+                    local total_pages = math.max(1, math.ceil(total_eps / per_page))
+                    local page = clamp(state.dmEpPage or 1, 1, total_pages)
+                    state.dmEpPage = page
+                    local s_idx = (page - 1) * per_page + 1
+                    local e_idx = math.min(total_eps, s_idx + per_page - 1)
+                    local cell_w = (pw - S(28) - S(4) * (cols - 1)) / cols
+                    local rows = math.ceil((e_idx - s_idx + 1) / cols)
+                    for idx = s_idx, e_idx do
+                        local ep = state.dmEpisodes[idx]
+                        local rel = idx - s_idx
+                        local r = math.floor(rel / cols)
+                        local c_i = rel % cols
+                        local cx = px + S(14) + c_i * (cell_w + S(4))
+                        local ry = cy + r * S(24)
+                        local ep_n = tonumber(ep.episode_num) or idx
+                        local active = (ep_n == cur_ep)
+                        local hov_ep = is_hovered(cx, ry, cx + cell_w, ry + S(20))
+                        draw_rect(ass, cx, ry, cell_w, S(20), active and C.BLUE or C.PILL_BG, active and "00" or (hov_ep and "70" or "B8"), S(5))
+                        draw_text(ass, cx + cell_w / 2, ry + S(10), 5, 10, C.WHITE, tostring(ep_n), active)
+                        add_hitbox("dm_ep_cell_" .. ep_n, cx, ry, cx + cell_w, ry + S(20), function()
+                            local raw = utils.format_json({
+                                provider = state.dmMeta.provider,
+                                external_id = state.dmMeta.external_id,
+                                title = state.dmMeta.title or "",
+                                year = tonumber(state.dmMeta.year) or 0,
+                                episode_override = ep_n,
+                            })
+                            if raw then mp.commandv("script-message", "mc-action", "set_danmaku_episode", raw) end
+                            state.dmEpPickerOpen = false
+                            render()
+                        end)
+                    end
+                    cy = cy + rows * S(24) + S(2)
+                    if total_pages > 1 then
+                        local prev_x1, prev_x2 = px + S(14), px + S(68)
+                        local next_x1, next_x2 = px + pw - S(68), px + pw - S(14)
+                        draw_rect(ass, prev_x1, cy, S(54), S(20), C.PILL_BG, (page > 1) and "A0" or "E0", S(5))
+                        draw_text(ass, (prev_x1 + prev_x2) / 2, cy + S(10), 5, 10, (page > 1) and C.WHITE or C.MUTED, "< 上页", false)
+                        if page > 1 then
+                            add_hitbox("dm_ep_prev_pg", prev_x1, cy, prev_x2, cy + S(20), function()
+                                state.dmEpPage = page - 1
+                                render()
+                            end)
+                        end
+                        draw_text(ass, px + pw / 2, cy + S(10), 5, 10, C.SOFT_WHITE, string.format("%d / %d", page, total_pages), false)
+                        draw_rect(ass, next_x1, cy, S(54), S(20), C.PILL_BG, (page < total_pages) and "A0" or "E0", S(5))
+                        draw_text(ass, (next_x1 + next_x2) / 2, cy + S(10), 5, 10, (page < total_pages) and C.WHITE or C.MUTED, "下页 >", false)
+                        if page < total_pages then
+                            add_hitbox("dm_ep_next_pg", next_x1, cy, next_x2, cy + S(20), function()
+                                state.dmEpPage = page + 1
+                                render()
+                            end)
+                        end
+                        cy = cy + S(24)
+                    end
+                end
+            end
         end
 
         local has_bound = (type(state.dmMeta) == "table" and state.dmMeta.bound == true)
@@ -1845,12 +1955,24 @@ mp.register_script_message("mc-sync", function(payload)
         sync_danmaku_timer()
     end
     if data.danmakuMeta ~= nil then
+        local prev_k = (type(state.dmMeta) == "table") and (tostring(state.dmMeta.provider or "") .. ":" .. tostring(state.dmMeta.external_id or "")) or ""
         state.dmMeta = (type(data.danmakuMeta) == "table") and data.danmakuMeta or nil
+        local next_k = (type(state.dmMeta) == "table") and (tostring(state.dmMeta.provider or "") .. ":" .. tostring(state.dmMeta.external_id or "")) or ""
+        if prev_k ~= next_k then
+            state.dmEpPickerOpen = false
+            state.dmEpisodes = {}
+            state.dmEpisodesDone = false
+            state.dmEpisodesKey = ""
+            state.dmEpPage = 1
+        end
     end
     if data.danmakuEmptyReason ~= nil then state.dmEmptyReason = tostring(data.danmakuEmptyReason or "") end
     if data.danmakuLoading ~= nil then state.dmLoading = data.danmakuLoading and true or false end
     if type(data.danmakuCandidates) == "table" then state.dmCandidates = data.danmakuCandidates end
     if data.danmakuSearchDone ~= nil then state.dmSearchDone = data.danmakuSearchDone and true or false end
+    if type(data.danmakuEpisodes) == "table" then state.dmEpisodes = data.danmakuEpisodes end
+    if data.danmakuEpisodesDone ~= nil then state.dmEpisodesDone = data.danmakuEpisodesDone and true or false end
+    if data.danmakuEpisodesKey ~= nil then state.dmEpisodesKey = tostring(data.danmakuEpisodesKey or "") end
     if data.danmakuFile ~= nil then
         load_danmaku_file(tostring(data.danmakuFile or ""))
     end

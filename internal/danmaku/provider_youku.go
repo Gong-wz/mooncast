@@ -51,9 +51,16 @@ func (p *youkuProvider) Search(ctx context.Context, keyword string) ([]AnimeCand
 	var res struct {
 		PageComponentList []struct {
 			CommonData *struct {
-				ShowID       string `json:"showId"`
-				IsYouku      *int   `json:"isYouku"`
-				TitleDTO     struct {
+				ShowID        string `json:"showId"`
+				IsYouku       *int   `json:"isYouku"`
+				HasYouku      *int   `json:"hasYouku"`
+				LeftButtonDTO *struct {
+					DisplayName string `json:"displayName"`
+					Action      *struct {
+						Value any `json:"value"`
+					} `json:"action"`
+				} `json:"leftButtonDTO"`
+				TitleDTO struct {
 					DisplayName string `json:"displayName"`
 				} `json:"titleDTO"`
 				Feature      string `json:"feature"`
@@ -73,9 +80,23 @@ func (p *youkuProvider) Search(ctx context.Context, keyword string) ([]AnimeCand
 		if cd == nil || strings.TrimSpace(cd.ShowID) == "" {
 			continue
 		}
-		// 过滤优酷站外导流空壳卡（例如爱奇艺独播剧在优酷搜索里会返回 isYouku: 0，videos.json 必为空）
-		if cd.IsYouku != nil && *cd.IsYouku == 0 {
+		// 过滤优酷站外导流空壳卡（isYouku==0）、未上映资料卡（isYouku==-1）与无优酷正片资源卡（hasYouku==0 / 无播放动作）
+		if cd.IsYouku != nil && *cd.IsYouku <= 0 {
 			continue
+		}
+		if cd.HasYouku != nil && *cd.HasYouku == 0 {
+			continue
+		}
+		if cd.LeftButtonDTO != nil {
+			if strings.TrimSpace(cd.LeftButtonDTO.DisplayName) == "查看详情" {
+				continue
+			}
+			if cd.LeftButtonDTO.Action != nil {
+				v := cd.LeftButtonDTO.Action.Value
+				if v == nil || strings.TrimSpace(fmt.Sprint(v)) == "" {
+					continue
+				}
+			}
 		}
 		if _, dup := seen[cd.ShowID]; dup {
 			continue

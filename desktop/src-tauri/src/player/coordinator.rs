@@ -749,6 +749,49 @@ impl PlaybackSessionCoordinator {
                                         });
                                     }
                                 }
+                                "list_danmaku_episodes" => {
+                                    if let Ok(v) = serde_json::from_str::<Value>(&a1) {
+                                        let prov = v.get("provider").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                        let ext_id = v.get("external_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                        if !prov.is_empty() && !ext_id.is_empty() {
+                                            let api_dm = api_ev.clone();
+                                            let ipc_dm = ipc_ev.clone();
+                                            let args_dm = switch_ctx_ev.args.clone();
+                                            tokio::spawn(async move {
+                                                let key = format!("{prov}:{ext_id}");
+                                                match api_dm
+                                                    .list_danmaku_episodes_raw(
+                                                        &prov,
+                                                        &ext_id,
+                                                        Some(&args_dm.server_origin),
+                                                        args_dm.auth_token.as_deref(),
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(items) => {
+                                                        let msg = serde_json::json!({
+                                                            "danmakuEpisodes": items,
+                                                            "danmakuEpisodesDone": true,
+                                                            "danmakuEpisodesKey": key
+                                                        })
+                                                        .to_string();
+                                                        let _ = ipc_dm.send_script_message("mc-sync", &msg).await;
+                                                    }
+                                                    Err(err) => {
+                                                        let msg = serde_json::json!({
+                                                            "danmakuEpisodes": [],
+                                                            "danmakuEpisodesDone": true,
+                                                            "danmakuEpisodesKey": key,
+                                                            "toast": format!("获取分集列表失败: {err}")
+                                                        })
+                                                        .to_string();
+                                                        let _ = ipc_dm.send_script_message("mc-sync", &msg).await;
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
                                 "set_danmaku_episode" => {
                                     if let Ok(v) = serde_json::from_str::<Value>(&a1) {
                                         let ep_ov = v.get("episode_override").and_then(|x| x.as_i64()).unwrap_or(0) as i32;

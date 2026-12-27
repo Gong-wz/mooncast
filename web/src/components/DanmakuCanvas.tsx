@@ -62,6 +62,7 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
   const anchorVideoRef = useRef<number>(-1);
   const anchorWallRef = useRef<number>(0);
   const lastDrawSigRef = useRef<string>('');
+  const nextLaneRef = useRef<number>(0);
 
   prefsRef.current = prefs;
   itemsRef.current = items;
@@ -75,6 +76,7 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       lastVideoTimeRef.current = -1;
       anchorVideoRef.current = -1;
       lastDrawSigRef.current = '';
+      nextLaneRef.current = 0;
       const v = videoRef.current;
       cursorRef.current = v ? binarySearchFirst(items, (v.currentTime || 0) - offsetRef.current) : 0;
     }
@@ -121,6 +123,7 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       lastVideoTimeRef.current = -1;
       anchorVideoRef.current = -1;
       lastDrawSigRef.current = '';
+      nextLaneRef.current = 0;
     };
     const videoEl = videoRef.current;
     videoEl?.addEventListener('seeked', onSeekClear);
@@ -182,6 +185,7 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       // Seek > 2.5s 或回退 > 0.3s：立刻清屏重定位，防止糊脸
       if (lastT < 0 || Math.abs(t - lastT) > 2.5 || t < lastT - 0.3) {
         activeRef.current = [];
+        nextLaneRef.current = 0;
         cursorRef.current = binarySearchFirst(curItems, Math.max(0, t - 0.1));
       }
       lastVideoTimeRef.current = t;
@@ -191,7 +195,9 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       const fontSize = Math.max(12, Math.round(baseFont * (p.font_scale || 1.0)));
       const lineHeight = Math.round(fontSize * 1.32);
       const topPad = Math.max(8, Math.round(cssH * 0.02));
-      const areaHeight = Math.max(lineHeight, Math.floor((cssH - topPad * 2) * (p.area || 0.5)));
+      const rawArea = p.area || 0.5;
+      const effectiveArea = rawArea >= 0.95 ? 0.92 : rawArea;
+      const areaHeight = Math.max(lineHeight, Math.floor((cssH - topPad * 2) * effectiveArea));
       const laneCount = Math.max(1, Math.floor(areaHeight / lineHeight));
 
       ctx.save();
@@ -225,7 +231,9 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
           let chosenLane = -1;
           if (mode === 1) {
             const newSpeed = (cssW + width) / scrollDur;
-            for (let lane = 0; lane < laneCount; lane++) {
+            const startLane = nextLaneRef.current % laneCount;
+            for (let off = 0; off < laneCount; off++) {
+              const lane = (startLane + off) % laneCount;
               let blocked = false;
               for (let i = list.length - 1; i >= 0; i--) {
                 const other = list[i];
@@ -251,6 +259,7 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
               }
               if (!blocked) {
                 chosenLane = lane;
+                nextLaneRef.current = (lane + 1) % laneCount;
                 break;
               }
             }

@@ -803,6 +803,31 @@ impl MoonCastApiClient {
         Ok(out)
     }
 
+    pub async fn list_danmaku_episodes_raw(
+        &self,
+        provider: &str,
+        external_id: &str,
+        override_origin: Option<&str>,
+        override_token: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        let base = self.effective_base_url(override_origin);
+        if base.is_empty() || provider.trim().is_empty() || external_id.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let path = format!(
+            "/api/v1/danmaku/episodes?provider={}&external_id={}",
+            encode_uri_component(provider.trim()),
+            encode_uri_component(external_id.trim())
+        );
+        let v = self
+            .request_json("GET", &base, &path, None, override_token)
+            .await?;
+        Ok(v.get("items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
     pub async fn bind_danmaku_raw(
         &self,
         media_key: &str,

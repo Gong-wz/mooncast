@@ -284,3 +284,35 @@ func TestLiveYunChuLing20MkvAndNoEmptyShells(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveYoukuNoUnlicensedOrUnreleasedShells(t *testing.T) {
+	if os.Getenv("MOONCAST_LIVE_DANMAKU") != "1" {
+		t.Skip("set MOONCAST_LIVE_DANMAKU=1 to run live network regression")
+	}
+	svc := NewService(t.TempDir(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. 《尚气》在优酷仅有无版权空壳(hasYouku=0)与未上映《尚气2》(isYouku=-1)，必须全部过滤
+	candsSQ := svc.SearchManual(ctx, "尚气", "movie")
+	for _, c := range candsSQ {
+		if c.Provider == "youku" {
+			t.Fatalf("leaked Youku unlicensed/unreleased shell for 尚气: %+v", c)
+		}
+	}
+
+	// 2. 《流浪地球》优酷搜索中未上映《流浪地球3》(hasYouku=0) 必须过滤，同时保留《流浪地球》/《流浪地球2》正片
+	candsLL := svc.SearchManual(ctx, "流浪地球", "movie")
+	hasRealYouku := false
+	for _, c := range candsLL {
+		if c.Provider == "youku" && strings.Contains(c.Title, "流浪地球3") {
+			t.Fatalf("leaked Youku unreleased shell 流浪地球3: %+v", c)
+		}
+		if c.Provider == "youku" && strings.Contains(c.Title, "流浪地球") {
+			hasRealYouku = true
+		}
+	}
+	if !hasRealYouku {
+		t.Fatalf("expected real Youku 流浪地球 movie candidate to remain, got %+v", candsLL)
+	}
+}
