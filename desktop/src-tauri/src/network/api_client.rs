@@ -195,7 +195,7 @@ pub fn save_danmaku_json_to_temp(items_json: &str) -> Result<std::path::PathBuf,
             .unwrap_or(std::time::UNIX_EPOCH);
         for ent in entries.flatten() {
             let p = ent.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("json") {
+            if matches!(p.extension().and_then(|s| s.to_str()), Some("json") | Some("ass")) {
                 if let Ok(meta) = ent.metadata() {
                     if meta.modified().map(|m| m < cutoff).unwrap_or(false) {
                         let _ = std::fs::remove_file(&p);

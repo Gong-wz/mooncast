@@ -182,6 +182,10 @@ impl MpvProcessManager {
             "--keepaspect-window=no".to_string(),
             "--osc=no".to_string(),
             "--osd-bar=no".to_string(),
+            "--video-sync=display-resample".to_string(),
+            "--interpolation=yes".to_string(),
+            "--tscale=oversample".to_string(),
+            "--secondary-sub-pos=96".to_string(),
             format!(
                 "--user-agent={}",
                 crate::player::redirect_resolver::BROWSER_USER_AGENT
@@ -512,6 +516,9 @@ mod tests {
         assert!(win_args.contains(&"--geometry=1152x648".to_string()));
         assert!(win_args.contains(&"--auto-window-resize=no".to_string()));
         assert!(win_args.contains(&"--osc=no".to_string()));
+        assert!(win_args.contains(&"--video-sync=display-resample".to_string()));
+        assert!(win_args.contains(&"--interpolation=yes".to_string()));
+        assert!(win_args.contains(&"--tscale=oversample".to_string()));
         assert!(win_args.contains(&"--keep-open=yes".to_string()));
         assert!(win_args.contains(&"--idle=yes".to_string()));
         assert!(!win_args.iter().any(|a| a == "--keep-open=no"));
@@ -540,6 +547,9 @@ mod tests {
         assert!(mac_args.contains(&"--no-config".to_string()));
         assert!(mac_args.contains(&"--load-scripts=no".to_string()));
         assert!(mac_args.contains(&"--vo=gpu-next,gpu".to_string()));
+        assert!(mac_args.contains(&"--video-sync=display-resample".to_string()));
+        assert!(mac_args.contains(&"--interpolation=yes".to_string()));
+        assert!(mac_args.contains(&"--tscale=oversample".to_string()));
         assert!(mac_args.contains(&"--tone-mapping=bt.2446a".to_string()));
         assert!(mac_args.contains(&"--gpu-api=auto".to_string()));
         assert!(mac_args.contains(&"--border=yes".to_string()));

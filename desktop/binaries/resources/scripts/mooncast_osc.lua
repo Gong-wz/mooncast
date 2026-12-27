@@ -10,8 +10,7 @@ local assdraw = require("mp.assdraw")
 
 local overlay = mp.create_osd_overlay("ass-events")
 overlay.z = 10
-local dm_overlay = mp.create_osd_overlay("ass-events")
-dm_overlay.z = -1
+local DM_TRACK_TITLE = "__mooncast_danmaku__"
 local IS_WIN = (package.config:sub(1, 1) == "\\")
 local UI_FONT = IS_WIN and "Microsoft YaHei UI" or "PingFang SC"
 local ui_scale = 1.0
@@ -64,25 +63,17 @@ local state = {
     dmCandidates = {},
     dmSearchDone = false,
     dmItems = {},
-    dmActive = {},
     draggingDmSlider = nil,
-    dmCursor = 1,
-    dmLastPos = -1,
-    dmAnchorPos = -1,
-    dmAnchorWall = 0,
-    dmRenderClock = 0,
-    dmLastFrameWall = 0,
-    dmLastRawT = -1,
-    dmLastRawMoveWall = 0,
-    dmLastRenderSig = "",
-    dmNextLane = 0,
     dmEpPickerOpen = false,
     dmEpisodes = {},
     dmEpisodesDone = false,
     dmEpisodesKey = "",
     dmEpPage = 1,
     dmFile = "",
-    dmTimer = nil,
+    dmAssFile = "",
+    dmTrackId = nil,
+    userSubSid = nil,
+    dmSyncingTracks = false,
     drawerScroll = 0,
     episodePage = 1,
     episodePageSize = 40,
@@ -263,11 +254,44 @@ local function get_tracks(kind)
     local list = mp.get_property_native("track-list") or {}
     local out = {}
     for _, t in ipairs(list) do
-        if t.type == kind then
+        if t.type == kind and not (kind == "sub" and t.title == DM_TRACK_TITLE) then
             table.insert(out, t)
         end
     end
     return out
+end
+
+local function find_dm_track_id()
+    local list = mp.get_property_native("track-list") or {}
+    for _, t in ipairs(list) do
+        if t.type == "sub" and t.title == DM_TRACK_TITLE then
+            return t.id
+        end
+    end
+    return nil
+end
+
+local function track_exists_by_id(kind, tid)
+    if not tid or tid <= 0 then return false end
+    for _, t in ipairs(get_tracks(kind)) do
+        if t.id == tid then return true end
+    end
+    return false
+end
+
+local function get_active_user_sub_sid()
+    if state.dmTrackId and find_dm_track_id() == state.dmTrackId then
+        local sec = mp.get_property_number("secondary-sid", -1)
+        if sec and sec > 0 and sec ~= state.dmTrackId then
+            return sec
+        end
+        return -1
+    end
+    local sid = mp.get_property_number("sid", -1)
+    if sid and sid > 0 and sid ~= state.dmTrackId then
+        return sid
+    end
+    return -1
 end
 
 local function toggle_drawer(name)
@@ -400,8 +424,8 @@ local function get_simple_drawer_items()
 end
 
 -- ============================================================
--- Built-in GPU Danmaku Renderer via mp.create_osd_overlay("ass-events")
--- Zero conflict with sid/secondary-sid, 100% 4K HDR/DV compatible.
+-- Native libass (.ass) Danmaku Track Renderer (60/120fps VSync)
+-- Renders via mpv sub-add + secondary-sid user subtitle coexistence.
 -- ============================================================
 local function dm_rgb_to_bgr_hex(rgb)
     local n = tonumber(rgb) or 16777215
@@ -432,31 +456,14 @@ local function dm_estimate_width(text, font_px)
     return w
 end
 
-local function dm_binary_search(items, target_sec)
-    local lo, hi = 1, #items + 1
-    while lo < hi do
-        local mid = math.floor((lo + hi) / 2)
-        if (items[mid][1] or 0) < target_sec then
-            lo = mid + 1
-        else
-            hi = mid
-        end
-    end
-    return lo
-end
-
-local function dm_clear_overlay()
-    state.dmActive = {}
-    state.dmLastPos = -1
-    state.dmAnchorPos = -1
-    state.dmAnchorWall = 0
-    state.dmLastFrameWall = 0
-    state.dmLastRawT = -1
-    state.dmLastRawMoveWall = 0
-    state.dmLastRenderSig = ""
-    state.dmNextLane = 0
-    dm_overlay.data = ""
-    dm_overlay:update()
+local function fmt_ass_time(sec)
+    if not sec or sec < 0 then sec = 0 end
+    local cs = math.floor(sec * 100 + 0.5)
+    local h = math.floor(cs / 360000)
+    local m = math.floor((cs % 360000) / 6000)
+    local s = math.floor((cs % 6000) / 100)
+    local c = cs % 100
+    return string.format("%d:%02d:%02d.%02d", h, m, s, c)
 end
 
 local function dm_emit_prefs_change()
@@ -466,252 +473,197 @@ local function dm_emit_prefs_change()
     end
 end
 
-local function render_danmaku()
-    if not state.dmPrefs.enabled or #state.dmItems == 0 then
-        if #state.dmActive > 0 or (dm_overlay.data and dm_overlay.data ~= "") then
-            dm_clear_overlay()
-        end
-        return
+local function dm_remove_ass_track()
+    state.dmSyncingTracks = true
+    local dm_sid = find_dm_track_id() or state.dmTrackId
+    if dm_sid then
+        pcall(mp.commandv, "sub-remove", dm_sid)
     end
-    local osd_w, osd_h = mp.get_osd_size()
-    if not osd_w or osd_w < 40 or not osd_h or osd_h < 40 then return end
-
-    local pos = mp.get_property_number("time-pos", -1)
-    if not pos or pos < 0 then return end
-    local offset = (type(state.dmMeta) == "table" and tonumber(state.dmMeta.offset_sec)) or 0
-    local raw_t = pos - offset
-    local user_paused = mp.get_property_bool("pause", false)
-    local play_rate = clamp(mp.get_property_number("speed", 1.0) or 1.0, 0.5, 2.5)
-    local now_wall = mp.get_time()
-
-    if math.abs(raw_t - (state.dmLastRawT or -1)) > 0.001 then
-        state.dmLastRawT = raw_t
-        state.dmLastRawMoveWall = now_wall
-    elseif (state.dmLastRawMoveWall or 0) <= 0 then
-        state.dmLastRawMoveWall = now_wall
+    state.dmTrackId = nil
+    pcall(mp.set_property, "secondary-sid", "no")
+    if state.userSubSid and track_exists_by_id("sub", state.userSubSid) then
+        pcall(mp.set_property_number, "sid", state.userSubSid)
     end
-    local raw_stalled = (not user_paused) and ((now_wall - (state.dmLastRawMoveWall or 0)) > 0.35)
-    local is_buffering = (not user_paused) and (
-        mp.get_property_bool("paused-for-cache", false)
-        or mp.get_property_bool("core-idle", false)
-        or raw_stalled
-    )
-    local is_actively_playing = (not user_paused) and (not is_buffering)
-    local should_advance = is_actively_playing or (is_buffering and #state.dmActive > 0)
+    state.dmSyncingTracks = false
+end
 
-    -- 发射时钟：仅在真正流畅播放时按单调墙钟推进；缓冲期间停发新弹幕（零剧透不丢弹幕）
-    local t = raw_t
-    if (not is_actively_playing) or state.dmAnchorPos < 0 then
-        state.dmAnchorPos = raw_t
-        state.dmAnchorWall = now_wall
-        t = raw_t
-    else
-        local pred = state.dmAnchorPos + (now_wall - state.dmAnchorWall) * play_rate
-        if math.abs(raw_t - pred) > 0.14 then
-            state.dmAnchorPos = raw_t
-            state.dmAnchorWall = now_wall
-            t = raw_t
-        else
-            t = pred
-        end
-    end
-
-    -- 运动时钟：正常播放或缓冲期仍有在屏弹幕时匀速推进，让在飞弹幕平滑飘出屏幕
-    if should_advance then
-        if (state.dmLastFrameWall or 0) > 0 then
-            local dt = clamp(now_wall - state.dmLastFrameWall, 0, 0.1)
-            state.dmRenderClock = (state.dmRenderClock or 0) + dt * play_rate
-        end
-        state.dmLastFrameWall = now_wall
-    else
-        state.dmLastFrameWall = 0
-    end
-    local rc = state.dmRenderClock or 0
-
-    -- 暂停或无在飞弹幕且参数/时间/窗口尺寸无变化时跳过重绘，零空转 CPU/GPU 消耗
-    local render_sig = string.format(
-        "%d|%.3f|%.3f|%dx%d|%.2f|%.2f|%.2f|%.2f|%d",
-        should_advance and 1 or 0, t, rc, osd_w, osd_h,
-        state.dmPrefs.font_scale or 1.0,
-        state.dmPrefs.speed or 1.0,
-        state.dmPrefs.opacity or 0.8,
-        state.dmPrefs.area or 0.5,
-        #state.dmActive
-    )
-    if (not should_advance) and render_sig == state.dmLastRenderSig then
-        return
-    end
-    state.dmLastRenderSig = render_sig
-
-    -- Seek > 2.5s or rewind > 0.3s -> clear active danmaku immediately
-    if state.dmLastPos < 0 or math.abs(t - state.dmLastPos) > 2.5 or t < state.dmLastPos - 0.3 then
-        state.dmActive = {}
-        state.dmNextLane = 0
-        state.dmLastFrameWall = should_advance and now_wall or 0
-        state.dmCursor = dm_binary_search(state.dmItems, math.max(0, t - 0.1))
-    end
-    state.dmLastPos = t
-
-    local base_font = clamp(math.floor(osd_h * 0.040 + 0.5), 18, 44)
-    local font_px = math.max(14, math.floor(base_font * (state.dmPrefs.font_scale or 1.0) + 0.5))
+local function dm_generate_ass_file()
+    if state.dmFile == "" or #state.dmItems == 0 then return nil end
+    local ass_path = state.dmFile .. ".ass"
+    local play_w, play_h = 1920, 1080
+    local font_scale = clamp(tonumber(state.dmPrefs.font_scale) or 1.0, 0.7, 1.5)
+    local font_px = clamp(math.floor(42 * font_scale + 0.5), 24, 72)
     local line_h = math.floor(font_px * 1.32 + 0.5)
-    local top_pad = math.max(10, math.floor(osd_h * 0.02))
-    local raw_area = state.dmPrefs.area or 0.5
+    local top_pad = 22
+    local raw_area = clamp(tonumber(state.dmPrefs.area) or 0.5, 0.25, 1.0)
     local eff_area = (raw_area >= 0.95) and 0.92 or raw_area
-    local area_h = math.max(line_h, math.floor((osd_h - top_pad * 2) * eff_area))
+    local area_h = math.max(line_h, math.floor((play_h - top_pad * 2) * eff_area))
     local lane_count = math.max(1, math.floor(area_h / line_h))
-    local h_gap = math.max(16, math.floor(font_px * 0.7))
+    local h_gap = math.max(20, math.floor(font_px * 0.75))
 
-    if is_actively_playing then
-        local speed_mul = clamp(state.dmPrefs.speed or 1.0, 0.5, 2.0)
-        local scroll_dur = 8.4 / (speed_mul * play_rate)
-        local fixed_dur = 4.2 / play_rate
+    local speed_mul = clamp(tonumber(state.dmPrefs.speed) or 1.0, 0.5, 2.0)
+    local scroll_dur = 8.4 / speed_mul
+    local fixed_dur = 4.2
+    local offset_sec = (type(state.dmMeta) == "table" and tonumber(state.dmMeta.offset_sec)) or 0
 
-        while state.dmCursor <= #state.dmItems do
-            local it = state.dmItems[state.dmCursor]
-            local it_t = tonumber(it[1]) or 0
-            if it_t > t then break end
-            state.dmCursor = state.dmCursor + 1
-
-            local txt = tostring(it[4] or "")
-            if (t - it_t) <= 1.8 and #state.dmActive < 48 and txt ~= "" then
-                local mode = (it[2] == 4 or it[2] == 5) and it[2] or 1
-                local tw = dm_estimate_width(txt, font_px)
-                local chosen = -1
-
-                if mode == 1 then
-                    local new_spd = (osd_w + tw) / scroll_dur
-                    local start_lane = (state.dmNextLane or 0) % lane_count
-                    for off = 0, lane_count - 1 do
-                        local lane = (start_lane + off) % lane_count
-                        local blocked = false
-                        for i = #state.dmActive, 1, -1 do
-                            local o = state.dmActive[i]
-                            if o.mode == 1 and o.lane == lane then
-                                local el = rc - o.spawn_clock
-                                local o_spd = (osd_w + o.w) / o.dur
-                                local o_right = osd_w - o_spd * el + o.w
-                                if o_right + h_gap > osd_w then
-                                    blocked = true
-                                elseif new_spd > o_spd then
-                                    local rem = math.max(0, o.dur - el)
-                                    if (osd_w - new_spd * rem) < h_gap then
-                                        blocked = true
-                                    end
-                                end
-                                break
-                            end
-                        end
-                        if not blocked then
-                            chosen = lane
-                            state.dmNextLane = (lane + 1) % lane_count
-                            break
-                        end
-                    end
-                else
-                    for i = 0, lane_count - 1 do
-                        local tl = (mode == 4) and (lane_count - 1 - i) or i
-                        local occ = false
-                        for j = 1, #state.dmActive do
-                            local o = state.dmActive[j]
-                            if o.mode == mode and o.lane == tl and (rc - o.spawn_clock) < o.dur then
-                                occ = true
-                                break
-                            end
-                        end
-                        if not occ then
-                            chosen = tl
-                            break
-                        end
-                    end
-                end
-
-                if chosen >= 0 then
-                    table.insert(state.dmActive, {
-                        text = esc_ass(txt),
-                        mode = mode,
-                        bgr = dm_rgb_to_bgr_hex(it[3]),
-                        spawn_clock = rc,
-                        dur = (mode == 1) and scroll_dur or fixed_dur,
-                        w = tw,
-                        lane = chosen,
-                    })
-                end
-            end
-        end
-    end
-
-    local alpha_byte = clamp(math.floor((1.0 - clamp(state.dmPrefs.opacity or 0.8, 0.2, 1.0)) * 255 + 0.5), 0, 220)
+    local alpha_byte = clamp(math.floor((1.0 - clamp(tonumber(state.dmPrefs.opacity) or 0.8, 0.2, 1.0)) * 255 + 0.5), 0, 220)
     local alpha_hex = string.format("%02X", alpha_byte)
-    local bord = math.max(1.5, font_px * 0.08)
 
-    local lines = {}
-    local next_active = {}
-    for i = 1, #state.dmActive do
-        local cm = state.dmActive[i]
-        local el = rc - cm.spawn_clock
-        if el >= 0 and el <= cm.dur then
-            local keep = true
-            local x = 0
-            if cm.mode == 1 then
-                local prog = el / cm.dur
-                x = osd_w - (osd_w + cm.w) * prog
-                if x + cm.w < -20 then keep = false end
+    local out = {
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "PlayResX: 1920",
+        "PlayResY: 1080",
+        "ScaledBorderAndShadow: yes",
+        "WrapStyle: 2",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        string.format(
+            "Style: DM,%s,%d,&H%sFFFFFF,&H%sFFFFFF,&H%s000000,&H00000000,-1,0,0,0,100,100,0,0,1,2.6,0,7,0,0,0,1",
+            UI_FONT, font_px, alpha_hex, alpha_hex, alpha_hex
+        ),
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    }
+
+    local scroll_lanes = {}
+    local fixed_top_end = {}
+    local fixed_bot_end = {}
+    local next_lane = 0
+
+    for _, it in ipairs(state.dmItems) do
+        local raw_t = tonumber(it[1]) or 0
+        local txt = tostring(it[4] or "")
+        if txt ~= "" then
+            local st = math.max(0, raw_t + offset_sec)
+            local mode = (it[2] == 4 or it[2] == 5) and it[2] or 1
+            local tw = math.floor(dm_estimate_width(txt, font_px) + 0.5)
+            local bgr = dm_rgb_to_bgr_hex(it[3])
+            local col_tag = (bgr ~= "FFFFFF") and string.format("\\1c&H%s&", bgr) or ""
+            local esc_txt = esc_ass(txt):gsub("\r", " "):gsub("\n", " ")
+
+            if mode == 1 then
+                local new_spd = (play_w + tw) / scroll_dur
+                local start_lane = next_lane % lane_count
+                local chosen = -1
+                for off = 0, lane_count - 1 do
+                    local lane = (start_lane + off) % lane_count
+                    local prev = scroll_lanes[lane]
+                    local blocked = false
+                    if prev and prev.end_t > st then
+                        local el = st - prev.start_t
+                        local o_right = play_w - prev.spd * el + prev.w
+                        if o_right + h_gap > play_w then
+                            blocked = true
+                        elseif new_spd > prev.spd then
+                            local rem = math.max(0, prev.end_t - st)
+                            if (play_w - new_spd * rem) < h_gap then
+                                blocked = true
+                            end
+                        end
+                    end
+                    if not blocked then
+                        chosen = lane
+                        next_lane = (lane + 1) % lane_count
+                        break
+                    end
+                end
+                if chosen >= 0 then
+                    local et = st + scroll_dur
+                    scroll_lanes[chosen] = { start_t = st, end_t = et, spd = new_spd, w = tw }
+                    local y = top_pad + chosen * line_h
+                    table.insert(out, string.format(
+                        "Dialogue: 0,%s,%s,DM,,0,0,0,,{\\an7\\move(%d,%d,%d,%d)%s}%s",
+                        fmt_ass_time(st), fmt_ass_time(et), play_w, y, -tw, y, col_tag, esc_txt
+                    ))
+                end
             else
-                x = math.max(8, (osd_w - cm.w) / 2)
-            end
-            if keep then
-                table.insert(next_active, cm)
-                local y = top_pad + cm.lane * line_h
-                if y + line_h <= top_pad + area_h + line_h * 0.35 then
-                    local align = (cm.mode == 1) and 7 or 8
-                    local draw_x = (cm.mode == 1) and x or (osd_w / 2)
-                    table.insert(lines, string.format(
-                        "{\\an%d\\pos(%.1f,%.1f)\\fn%s\\fs%d\\b1\\bord%.1f\\shad0\\1c&H%s&\\3c&H000000&\\1a&H%s&\\3a&H%s&}%s",
-                        align, draw_x, y, UI_FONT, font_px, bord, cm.bgr, alpha_hex, alpha_hex, cm.text
+                local tbl = (mode == 4) and fixed_bot_end or fixed_top_end
+                local chosen = -1
+                for i = 0, lane_count - 1 do
+                    local tl = (mode == 4) and (lane_count - 1 - i) or i
+                    if (tbl[tl] or -1) <= st then
+                        chosen = tl
+                        break
+                    end
+                end
+                if chosen >= 0 then
+                    local et = st + fixed_dur
+                    tbl[chosen] = et
+                    local y = top_pad + chosen * line_h
+                    table.insert(out, string.format(
+                        "Dialogue: 1,%s,%s,DM,,0,0,0,,{\\an8\\pos(960,%d)%s}%s",
+                        fmt_ass_time(st), fmt_ass_time(et), y, col_tag, esc_txt
                     ))
                 end
             end
         end
     end
-    state.dmActive = next_active
 
-    dm_overlay.res_x = osd_w
-    dm_overlay.res_y = osd_h
-    dm_overlay.data = table.concat(lines, "\n")
-    dm_overlay:update()
+    local f = io.open(ass_path, "wb")
+    if not f then return nil end
+    f:write(table.concat(out, "\n"))
+    f:close()
+    state.dmAssFile = ass_path
+    return ass_path
 end
 
-local function sync_danmaku_timer()
-    local should_run = (state.dmPrefs.enabled == true) and (#state.dmItems > 0)
-    if should_run then
-        if not state.dmTimer then
-            state.dmTimer = mp.add_periodic_timer(1 / 60, function()
-                local ok, err = pcall(render_danmaku)
-                if not ok then msg.error("danmaku render error: " .. tostring(err)) end
-            end)
-        else
-            state.dmTimer:resume()
-        end
-    else
-        if state.dmTimer then
-            state.dmTimer:stop()
-        end
-        dm_clear_overlay()
+local function dm_apply_ass_track()
+    if state.dmPrefs.enabled ~= true or #state.dmItems == 0 or state.dmFile == "" then
+        dm_remove_ass_track()
+        return
     end
+    local ass_path = dm_generate_ass_file()
+    if not ass_path then return end
+
+    state.dmSyncingTracks = true
+    local cur_sid = mp.get_property_number("sid", -1)
+    if cur_sid and cur_sid > 0 and cur_sid ~= state.dmTrackId and track_exists_by_id("sub", cur_sid) then
+        state.userSubSid = cur_sid
+    elseif not state.userSubSid then
+        local cur_sec = mp.get_property_number("secondary-sid", -1)
+        if cur_sec and cur_sec > 0 and cur_sec ~= state.dmTrackId and track_exists_by_id("sub", cur_sec) then
+            state.userSubSid = cur_sec
+        end
+    end
+
+    local old_dm_sid = find_dm_track_id() or state.dmTrackId
+    if old_dm_sid then
+        pcall(mp.commandv, "sub-remove", old_dm_sid)
+        state.dmTrackId = nil
+    end
+
+    local ok_add = pcall(mp.commandv, "sub-add", ass_path, "auto", DM_TRACK_TITLE)
+    if ok_add then
+        local dm_sid = find_dm_track_id()
+        if dm_sid then
+            state.dmTrackId = dm_sid
+            pcall(mp.set_property_number, "sid", dm_sid)
+            pcall(mp.set_property_bool, "sub-visibility", true)
+            if state.userSubSid and track_exists_by_id("sub", state.userSubSid) then
+                pcall(mp.set_property_number, "secondary-sid", state.userSubSid)
+                pcall(mp.set_property_number, "secondary-sub-pos", 96)
+                pcall(mp.set_property_bool, "secondary-sub-visibility", true)
+            else
+                pcall(mp.set_property, "secondary-sid", "no")
+            end
+        end
+    end
+    state.dmSyncingTracks = false
 end
 
 local function load_danmaku_file(path)
     state.dmFile = path or ""
     state.dmItems = {}
-    dm_clear_overlay()
     if state.dmFile == "" then
-        sync_danmaku_timer()
+        dm_remove_ass_track()
         return
     end
     local f = io.open(state.dmFile, "rb")
     if not f then
-        sync_danmaku_timer()
+        dm_remove_ass_track()
         return
     end
     local raw = f:read("*a")
@@ -722,7 +674,7 @@ local function load_danmaku_file(path)
             state.dmItems = parsed
         end
     end
-    sync_danmaku_timer()
+    dm_apply_ass_track()
 end
 
 local function render_danmaku_popover(ass, dock_y, osd_w)
@@ -809,7 +761,7 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
         draw_circle(ass, knob_x, sw_y + sw_h / 2, S(8), C.WHITE, "00")
         add_hitbox("dm_toggle_enabled", sw_x - S(6), cy, px + pw - S(10), cy + S(28), function()
             state.dmPrefs.enabled = not (state.dmPrefs.enabled == true)
-            sync_danmaku_timer()
+            dm_apply_ass_track()
             dm_emit_prefs_change()
             render()
         end)
@@ -854,7 +806,7 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
             (cur_font - 0.7) / 0.8,
             function(r, commit)
                 state.dmPrefs.font_scale = math.floor((0.7 + r * 0.8) * 20 + 0.5) / 20
-                if commit then dm_emit_prefs_change() end
+                if commit then dm_apply_ass_track(); dm_emit_prefs_change() end
             end
         )
 
@@ -863,7 +815,7 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
             (cur_speed - 0.5) / 1.5,
             function(r, commit)
                 state.dmPrefs.speed = math.floor((0.5 + r * 1.5) * 10 + 0.5) / 10
-                if commit then dm_emit_prefs_change() end
+                if commit then dm_apply_ass_track(); dm_emit_prefs_change() end
             end
         )
 
@@ -872,7 +824,7 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
             (cur_op - 0.2) / 0.8,
             function(r, commit)
                 state.dmPrefs.opacity = math.floor((0.2 + r * 0.8) * 20 + 0.5) / 20
-                if commit then dm_emit_prefs_change() end
+                if commit then dm_apply_ass_track(); dm_emit_prefs_change() end
             end
         )
 
@@ -893,6 +845,7 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
             draw_text(ass, ax + aw / 2, cy + S(13), 5, 11, C.WHITE, a.label, active)
             add_hitbox("dm_area_" .. i, ax, cy, ax + aw, cy + S(26), function()
                 state.dmPrefs.area = a.v
+                dm_apply_ass_track()
                 dm_emit_prefs_change()
                 render()
             end)
@@ -909,6 +862,7 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
             state.dmPrefs.speed = 1.0
             state.dmPrefs.opacity = 0.8
             state.dmPrefs.area = 0.5
+            dm_apply_ass_track()
             dm_emit_prefs_change()
             render()
         end)
@@ -922,8 +876,8 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
             local off_s = ""
             if ep_off > 0 then off_s = string.format(" (+%d)", ep_off)
             elseif ep_off < 0 then off_s = string.format(" (%d)", ep_off) end
-            draw_card(ass, px + S(14), cy, pw - S(28), S(28), C.PILL_BG, "A8", S(7), "B8")
-            draw_text(ass, px + S(22), cy + S(14), 4, 11, C.WHITE, string.format("集数校准：第%d集%s", cur_ep, off_s), true)
+            draw_rect(ass, px + S(14), cy, pw - S(28), S(28), C.PILL_BG, "E8", S(7))
+            draw_text(ass, px + S(22), cy + S(14), 4, 11, C.SOFT_WHITE, string.format("集数校准：第%d集%s", cur_ep, off_s), false)
             local bw_pm = S(38)
             local bw_pick = S(40)
             local p_x2 = px + pw - S(18)
@@ -933,8 +887,8 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
             local m_x2 = pk_x1 - S(4)
             local m_x1 = m_x2 - bw_pm
             local hov_m = is_hovered(m_x1, cy + S(3), m_x2, cy + S(25))
-            draw_rect(ass, m_x1, cy + S(3), bw_pm, S(22), C.PILL_BG, hov_m and "60" or "88", S(5))
-            draw_text(ass, (m_x1 + m_x2) / 2, cy + S(14), 5, 10, (cur_ep > 1) and C.WHITE or C.MUTED, "-1集", true)
+            draw_rect(ass, m_x1, cy + S(3), bw_pm, S(22), C.BLUE, (cur_ep > 1) and (hov_m and "00" or "18") or "88", S(5))
+            draw_text(ass, (m_x1 + m_x2) / 2, cy + S(14), 5, 10, C.WHITE, "-1集", true)
             if cur_ep > 1 then
                 add_hitbox("dm_ep_dec", m_x1, cy + S(3), m_x2, cy + S(25), function()
                     local raw = utils.format_json({
@@ -967,7 +921,7 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
                 render()
             end)
             local hov_p = is_hovered(p_x1, cy + S(3), p_x2, cy + S(25))
-            draw_rect(ass, p_x1, cy + S(3), bw_pm, S(22), C.PILL_BG, hov_p and "60" or "88", S(5))
+            draw_rect(ass, p_x1, cy + S(3), bw_pm, S(22), C.BLUE, hov_p and "00" or "18", S(5))
             draw_text(ass, (p_x1 + p_x2) / 2, cy + S(14), 5, 10, C.WHITE, "+1集", true)
             add_hitbox("dm_ep_inc", p_x1, cy + S(3), p_x2, cy + S(25), function()
                 local raw = utils.format_json({
@@ -1011,7 +965,7 @@ local function render_danmaku_popover(ass, dock_y, osd_w)
                         local ep_n = tonumber(ep.episode_num) or idx
                         local active = (ep_n == cur_ep)
                         local hov_ep = is_hovered(cx, ry, cx + cell_w, ry + S(20))
-                        draw_rect(ass, cx, ry, cell_w, S(20), active and C.BLUE or C.PILL_BG, active and "00" or (hov_ep and "70" or "B8"), S(5))
+                        draw_rect(ass, cx, ry, cell_w, S(20), active and C.BLUE or C.PILL_BG, active and "00" or (hov_ep and "C4" or "E8"), S(5))
                         draw_text(ass, cx + cell_w / 2, ry + S(10), 5, 10, C.WHITE, tostring(ep_n), active)
                         add_hitbox("dm_ep_cell_" .. ep_n, cx, ry, cx + cell_w, ry + S(20), function()
                             local raw = utils.format_json({
@@ -1157,13 +1111,19 @@ local function render_sub_popover(ass, dock_y, osd_w)
 
     if state.subTab == "tracks" then
         local rows = {}
-        local cur_sid = mp.get_property_number("sid", -1)
+        local cur_sid = get_active_user_sub_sid()
+        local dm_active = (state.dmTrackId and find_dm_track_id() == state.dmTrackId)
         table.insert(rows, {
             label = "关闭字幕",
             tag = (not cur_sid or cur_sid <= 0) and "当前" or "",
             active = (not cur_sid or cur_sid <= 0),
             action = function()
-                mp.set_property("sid", "no")
+                state.userSubSid = nil
+                if dm_active then
+                    mp.set_property("secondary-sid", "no")
+                else
+                    mp.set_property("sid", "no")
+                end
                 state.drawer = nil
                 show_toast("已关闭字幕")
             end
@@ -1175,7 +1135,14 @@ local function render_sub_popover(ass, dock_y, osd_w)
                 tag = t.external and "外挂" or "内嵌",
                 active = (t.id == cur_sid),
                 action = function()
-                    mp.set_property_number("sid", t.id)
+                    state.userSubSid = t.id
+                    if dm_active then
+                        mp.set_property_number("secondary-sid", t.id)
+                        mp.set_property_number("secondary-sub-pos", 96)
+                        mp.set_property_bool("secondary-sub-visibility", true)
+                    else
+                        mp.set_property_number("sid", t.id)
+                    end
                     state.drawer = nil
                     show_toast("字幕: " .. name)
                 end
@@ -1849,7 +1816,7 @@ local function render_inner()
         draw_text(ass, lx + S(4), btn_y + btn_h / 2, 4, 13, C.SOFT_WHITE, time_label, false)
 
         -- Right controls (rendered right-to-left; 选集 is pinned at highest priority so it is never dropped)
-        local cur_sid = mp.get_property_number("sid", -1)
+        local cur_sid = get_active_user_sub_sid()
         local sub_active = (cur_sid and cur_sid > 0) or (state.drawer == "sub")
         local sp = mp.get_property_number("speed", 1.0) or 1.0
         local q_label = "画质"
@@ -1982,12 +1949,31 @@ mp.register_script_message("mc-sync", function(payload)
     if data.resetPosPending ~= nil then state.resetPosPending = data.resetPosPending and true or false end
     if type(data.danmakuPrefs) == "table" then
         local dp = data.danmakuPrefs
+        local changed = (state.dmPrefs.enabled ~= (dp.enabled and true or false))
         state.dmPrefs.enabled = dp.enabled and true or false
-        if type(dp.font_scale) == "number" then state.dmPrefs.font_scale = clamp(dp.font_scale, 0.7, 1.5) end
-        if type(dp.speed) == "number" then state.dmPrefs.speed = clamp(dp.speed, 0.5, 2.0) end
-        if type(dp.opacity) == "number" then state.dmPrefs.opacity = clamp(dp.opacity, 0.2, 1.0) end
-        if type(dp.area) == "number" then state.dmPrefs.area = clamp(dp.area, 0.25, 1.0) end
-        sync_danmaku_timer()
+        if type(dp.font_scale) == "number" then
+            local nv = clamp(dp.font_scale, 0.7, 1.5)
+            if math.abs((state.dmPrefs.font_scale or 1.0) - nv) > 0.001 then changed = true end
+            state.dmPrefs.font_scale = nv
+        end
+        if type(dp.speed) == "number" then
+            local nv = clamp(dp.speed, 0.5, 2.0)
+            if math.abs((state.dmPrefs.speed or 1.0) - nv) > 0.001 then changed = true end
+            state.dmPrefs.speed = nv
+        end
+        if type(dp.opacity) == "number" then
+            local nv = clamp(dp.opacity, 0.2, 1.0)
+            if math.abs((state.dmPrefs.opacity or 0.8) - nv) > 0.001 then changed = true end
+            state.dmPrefs.opacity = nv
+        end
+        if type(dp.area) == "number" then
+            local nv = clamp(dp.area, 0.25, 1.0)
+            if math.abs((state.dmPrefs.area or 0.5) - nv) > 0.001 then changed = true end
+            state.dmPrefs.area = nv
+        end
+        if changed and #state.dmItems > 0 then
+            dm_apply_ass_track()
+        end
     end
     if data.danmakuMeta ~= nil then
         local prev_k = (type(state.dmMeta) == "table") and (tostring(state.dmMeta.provider or "") .. ":" .. tostring(state.dmMeta.external_id or "")) or ""
@@ -2151,6 +2137,26 @@ mp.register_event("playback-restart", function()
         state.spinnerTimer:stop()
     end
     render()
+end)
+
+mp.register_event("end-file", function()
+    state.dmTrackId = nil
+    state.userSubSid = nil
+end)
+
+mp.observe_property("sid", "number", function(_, val)
+    if state.dmSyncingTracks then return end
+    if state.dmPrefs.enabled == true and state.dmTrackId and find_dm_track_id() == state.dmTrackId then
+        if val and val > 0 and val ~= state.dmTrackId and track_exists_by_id("sub", val) then
+            state.dmSyncingTracks = true
+            state.userSubSid = val
+            pcall(mp.set_property_number, "sid", state.dmTrackId)
+            pcall(mp.set_property_number, "secondary-sid", val)
+            pcall(mp.set_property_number, "secondary-sub-pos", 96)
+            pcall(mp.set_property_bool, "secondary-sub-visibility", true)
+            state.dmSyncingTracks = false
+        end
+    end
 end)
 
 mp.observe_property("time-pos", "number", function(_, val)
