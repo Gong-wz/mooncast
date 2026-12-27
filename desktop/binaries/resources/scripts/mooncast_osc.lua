@@ -11,6 +11,7 @@ local assdraw = require("mp.assdraw")
 local overlay = mp.create_osd_overlay("ass-events")
 overlay.z = 10
 local DM_TRACK_TITLE = "__mooncast_danmaku__"
+local DM_FPS_FILTER_LABEL = "mc_dm_fps"
 local IS_WIN = (package.config:sub(1, 1) == "\\")
 local UI_FONT = IS_WIN and "Microsoft YaHei UI" or "PingFang SC"
 local ui_scale = 1.0
@@ -473,6 +474,35 @@ local function dm_emit_prefs_change()
     end
 end
 
+local function dm_has_fps_filter()
+    local vfs = mp.get_property_native("vf") or {}
+    for _, f in ipairs(vfs) do
+        if f.label == DM_FPS_FILTER_LABEL then
+            return true
+        end
+    end
+    return false
+end
+
+local function dm_sync_fps_filter(enable)
+    local has = dm_has_fps_filter()
+    if enable then
+        local vfps = mp.get_property_number("container-fps", 0) or 0
+        if vfps <= 0 then
+            vfps = mp.get_property_number("estimated-vf-fps", 0) or 0
+        end
+        if vfps > 0 and vfps < 50 then
+            if not has then
+                pcall(mp.commandv, "vf", "add", "@" .. DM_FPS_FILTER_LABEL .. ":lavfi=[fps=fps=60]")
+            end
+        elseif has then
+            pcall(mp.commandv, "vf", "remove", "@" .. DM_FPS_FILTER_LABEL)
+        end
+    elseif has then
+        pcall(mp.commandv, "vf", "remove", "@" .. DM_FPS_FILTER_LABEL)
+    end
+end
+
 local function dm_remove_ass_track()
     state.dmSyncingTracks = true
     local dm_sid = find_dm_track_id() or state.dmTrackId
@@ -484,6 +514,7 @@ local function dm_remove_ass_track()
     if state.userSubSid and track_exists_by_id("sub", state.userSubSid) then
         pcall(mp.set_property_number, "sid", state.userSubSid)
     end
+    dm_sync_fps_filter(false)
     state.dmSyncingTracks = false
 end
 
@@ -649,6 +680,7 @@ local function dm_apply_ass_track()
             else
                 pcall(mp.set_property, "secondary-sid", "no")
             end
+            dm_sync_fps_filter(true)
         end
     end
     state.dmSyncingTracks = false
@@ -2142,6 +2174,13 @@ end)
 mp.register_event("end-file", function()
     state.dmTrackId = nil
     state.userSubSid = nil
+    dm_sync_fps_filter(false)
+end)
+
+mp.observe_property("container-fps", "number", function(_, val)
+    if val and val > 0 and state.dmPrefs.enabled == true and #state.dmItems > 0 then
+        dm_sync_fps_filter(true)
+    end
 end)
 
 mp.observe_property("sid", "number", function(_, val)
