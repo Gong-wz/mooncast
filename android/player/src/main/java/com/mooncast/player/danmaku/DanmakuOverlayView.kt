@@ -31,7 +31,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
         val text: String,
         val mode: Int,
         val color: Int,
-        val startTimeSec: Float,
+        val spawnClockSec: Float,
         val durationSec: Float,
         val widthPx: Float,
         val lane: Int
@@ -40,6 +40,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
     private var positionProvider: (() -> Long)? = null
     private var playingProvider: (() -> Boolean)? = null
     private var speedProvider: (() -> Float)? = null
+    private var bufferingProvider: (() -> Boolean)? = null
 
     private var items: List<DanmakuComment> = emptyList()
     private var prefs: DanmakuPrefs = DanmakuPrefs()
@@ -51,6 +52,8 @@ class DanmakuOverlayView @JvmOverloads constructor(
     private var lastVideoTimeSec: Float = -1f
     private var anchorVideoSec: Float = -1f
     private var anchorWallSec: Double = 0.0
+    private var renderClockSec: Float = 0f
+    private var lastFrameWallSec: Double = 0.0
     private var nextLane: Int = 0
     private var running: Boolean = false
     private val pausedWakeRunnable = Runnable {
@@ -83,11 +86,13 @@ class DanmakuOverlayView @JvmOverloads constructor(
     fun bindPlaybackProviders(
         positionMs: () -> Long,
         isPlaying: () -> Boolean,
-        playbackSpeed: () -> Float
+        playbackSpeed: () -> Float,
+        isBuffering: () -> Boolean = { false }
     ) {
         positionProvider = positionMs
         playingProvider = isPlaying
         speedProvider = playbackSpeed
+        bufferingProvider = isBuffering
         syncRunningState()
     }
 
@@ -121,6 +126,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
         cursor = 0
         lastVideoTimeSec = -1f
         anchorVideoSec = -1f
+        lastFrameWallSec = 0.0
         nextLane = 0
         invalidate()
     }
@@ -153,12 +159,15 @@ class DanmakuOverlayView @JvmOverloads constructor(
     override fun doFrame(frameTimeNanos: Long) {
         if (!running) return
         val isPlaying = playingProvider?.invoke() ?: false
-        if (isPlaying) {
+        val isBuf = bufferingProvider?.invoke() ?: false
+        val shouldAnimate = (isPlaying && !isBuf) || (isBuf && active.isNotEmpty())
+        if (shouldAnimate) {
             invalidate()
             Choreographer.getInstance().postFrameCallback(this)
         } else {
-            // 暂停时停止 60/120Hz 空转重绘，降频为 250ms 轻量轮询等待恢复播放，显著降低高刷屏耗电
+            // 暂停或缓冲已清空在飞弹幕时停止 60/120Hz 空转重绘，降频为 250ms 轻量轮询
             anchorVideoSec = -1f
+            lastFrameWallSec = 0.0
             removeCallbacks(pausedWakeRunnable)
             postDelayed(pausedWakeRunnable, 250L)
         }
@@ -177,11 +186,14 @@ class DanmakuOverlayView @JvmOverloads constructor(
         val posMs = positionProvider?.invoke() ?: return
         val rawT = (posMs / 1000f) - offsetSec
         val isPlaying = playingProvider?.invoke() ?: false
+        val isBuf = bufferingProvider?.invoke() ?: false
+        val isActivelyPlaying = isPlaying && !isBuf
+        val shouldAnimate = isActivelyPlaying || (isBuf && active.isNotEmpty())
         val playRate = (speedProvider?.invoke() ?: 1.0f).coerceIn(0.5f, 2.5f)
         val nowWall = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0
 
-        // 单调墙钟平滑插值：彻底消除 MPV 内核 24/25fps time-pos 步进卡顿，EXO/MPV 均可跑满 60/120fps
-        val t = if (!isPlaying || anchorVideoSec < 0f) {
+        // 发射时钟：仅在真正流畅播放时按单调墙钟推进；缓冲期间停发新弹幕（零剧透不丢弹幕）
+        val t = if (!isActivelyPlaying || anchorVideoSec < 0f) {
             anchorVideoSec = rawT
             anchorWallSec = nowWall
             rawT
@@ -196,10 +208,23 @@ class DanmakuOverlayView @JvmOverloads constructor(
             }
         }
 
+        // 运动时钟：正常播放或缓冲期间有在飞弹幕时匀速推进，让在飞弹幕平滑飘出屏幕
+        if (shouldAnimate) {
+            if (lastFrameWallSec > 0.0) {
+                val dt = (nowWall - lastFrameWallSec).coerceIn(0.0, 0.1).toFloat()
+                renderClockSec += dt * playRate
+            }
+            lastFrameWallSec = nowWall
+        } else {
+            lastFrameWallSec = 0.0
+        }
+        val rc = renderClockSec
+
         // Seek > 2.5s 或回退 > 0.3s 立即清屏重定位，杜绝糊脸
         if (lastVideoTimeSec < 0f || abs(t - lastVideoTimeSec) > 2.5f || t < lastVideoTimeSec - 0.3f) {
             active.clear()
             nextLane = 0
+            lastFrameWallSec = if (shouldAnimate) nowWall else 0.0
             cursor = DanmakuCompactParser.binarySearchFirst(list, max(0f, t - 0.1f))
         }
         lastVideoTimeSec = t
@@ -218,7 +243,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
         strokePaint.strokeWidth = max(2f, fontSizePx * 0.13f)
         strokePaint.color = Color.argb((alphaInt * 0.82f).roundToInt(), 0, 0, 0)
 
-        if (isPlaying) {
+        if (isActivelyPlaying) {
             val scrollDur = 8.2f / (prefs.speed * playRate)
             val fixedDur = 4.2f / playRate
 
@@ -231,7 +256,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
                 if (active.size >= maxOnScreen) continue
 
                 val tw = fillPaint.measureText(item.text)
-                val chosenLane = pickLane(item.mode, t, w, tw, scrollDur, laneCount)
+                val chosenLane = pickLane(item.mode, rc, w, tw, scrollDur, laneCount)
                 if (chosenLane < 0) continue
 
                 active.add(
@@ -239,7 +264,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
                         text = item.text,
                         mode = item.mode,
                         color = item.color,
-                        startTimeSec = t,
+                        spawnClockSec = rc,
                         durationSec = if (item.mode == 1) scrollDur else fixedDur,
                         widthPx = tw,
                         lane = chosenLane
@@ -254,7 +279,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
         val iter = active.iterator()
         while (iter.hasNext()) {
             val cm = iter.next()
-            val elapsed = t - cm.startTimeSec
+            val elapsed = rc - cm.spawnClockSec
             if (elapsed < 0f || elapsed > cm.durationSec) {
                 iter.remove()
                 continue
@@ -304,7 +329,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
                 for (i in active.size - 1 downTo 0) {
                     val other = active[i]
                     if (other.mode != 1 || other.lane != lane) continue
-                    val elapsed = nowSec - other.startTimeSec
+                    val elapsed = nowSec - other.spawnClockSec
                     val otherSpeed = (viewWidth + other.widthPx) / other.durationSec
                     val otherRight = viewWidth - otherSpeed * elapsed + other.widthPx
                     if (otherRight + laneHGapPx > viewWidth) {
@@ -331,7 +356,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
             for (i in 0 until laneCount) {
                 val targetLane = if (mode == 4) laneCount - 1 - i else i
                 val occupied = active.any {
-                    it.mode == mode && it.lane == targetLane && (nowSec - it.startTimeSec) < it.durationSec
+                    it.mode == mode && it.lane == targetLane && (nowSec - it.spawnClockSec) < it.durationSec
                 }
                 if (!occupied) return targetLane
             }

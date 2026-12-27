@@ -869,3 +869,54 @@ func TestCacheCountAndClearSearchCache(t *testing.T) {
 		t.Fatalf("expected all search cache stats zero after ClearSearchCache, got %+v", after)
 	}
 }
+
+type mockCheckerRT func(*http.Request) (*http.Response, error)
+
+func (fn mockCheckerRT) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestCheckerRejectsEmptyNestedDirAndMarkInvalidPrunesPool(t *testing.T) {
+	checker := NewQuarkLinkChecker(nil)
+	checker.http = &http.Client{
+		Transport: mockCheckerRT(func(r *http.Request) (*http.Response, error) {
+			body := `{"code":404}`
+			switch {
+			case strings.Contains(r.URL.Path, "token"):
+				body = `{"code":0,"data":{"stoken":"st_empty"}}`
+			case strings.Contains(r.URL.Path, "detail"):
+				// 顶层含 1 个子目录，但 AllFileNum=2, FileOnlyNum=0（纯空套娃目录，0 个实际文件）
+				body = `{"code":0,"data":{"share":{"size":0,"file_num":1,"all_file_num":2,"file_only_num":0,"status":1},"list":[{"fid":"d1","file_name":"全集","dir":true,"file_type":0,"include_items":0}]}}`
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    r,
+			}, nil
+		}),
+	}
+
+	state, reason, _, _ := checker.CheckOneWithMeta(context.Background(), "https://pan.quark.cn/s/emptynested01", "")
+	if state != checkStateBad {
+		t.Fatalf("expected empty nested dir share to be checkStateBad, got %s (%s)", state, reason)
+	}
+
+	f := NewFacade(nil, t.TempDir(), nil)
+	badURL := "https://pan.quark.cn/s/novideo999"
+	goodURL := "https://pan.quark.cn/s/hasvideo888"
+	f.setCachedPool("两京十五日", &cachedSearchPool{
+		items: []SearchItem{
+			{Title: "假合集", URL: badURL},
+			{Title: "真4K", URL: goodURL},
+		},
+		expiresAt: time.Now().Add(5 * time.Minute),
+	})
+	f.MarkLinkInvalid(badURL, "", "未检测到视频文件")
+
+	if st, _ := f.checker.CheckOne(context.Background(), badURL, ""); st != checkStateBad {
+		t.Fatalf("expected MarkLinkInvalid to cache bad state, got %s", st)
+	}
+	pool := f.getCachedPool("两京十五日")
+	if pool == nil || len(pool.items) != 1 || pool.items[0].URL != goodURL {
+		t.Fatalf("expected MarkLinkInvalid to prune bad URL from poolCache, got %+v", pool)
+	}
+}

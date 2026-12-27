@@ -70,6 +70,10 @@ local state = {
     dmLastPos = -1,
     dmAnchorPos = -1,
     dmAnchorWall = 0,
+    dmRenderClock = 0,
+    dmLastFrameWall = 0,
+    dmLastRawT = -1,
+    dmLastRawMoveWall = 0,
     dmLastRenderSig = "",
     dmNextLane = 0,
     dmEpPickerOpen = false,
@@ -446,6 +450,9 @@ local function dm_clear_overlay()
     state.dmLastPos = -1
     state.dmAnchorPos = -1
     state.dmAnchorWall = 0
+    state.dmLastFrameWall = 0
+    state.dmLastRawT = -1
+    state.dmLastRawMoveWall = 0
     state.dmLastRenderSig = ""
     state.dmNextLane = 0
     dm_overlay.data = ""
@@ -473,13 +480,28 @@ local function render_danmaku()
     if not pos or pos < 0 then return end
     local offset = (type(state.dmMeta) == "table" and tonumber(state.dmMeta.offset_sec)) or 0
     local raw_t = pos - offset
-    local paused = mp.get_property_bool("pause", false)
+    local user_paused = mp.get_property_bool("pause", false)
     local play_rate = clamp(mp.get_property_number("speed", 1.0) or 1.0, 0.5, 2.5)
     local now_wall = mp.get_time()
 
-    -- 单调墙钟平滑插值：彻底消除 24/25fps 视频 time-pos 阶梯跳变导致的 40Hz 拍频抖动，实现 60fps 丝滑滚动
+    if math.abs(raw_t - (state.dmLastRawT or -1)) > 0.001 then
+        state.dmLastRawT = raw_t
+        state.dmLastRawMoveWall = now_wall
+    elseif (state.dmLastRawMoveWall or 0) <= 0 then
+        state.dmLastRawMoveWall = now_wall
+    end
+    local raw_stalled = (not user_paused) and ((now_wall - (state.dmLastRawMoveWall or 0)) > 0.35)
+    local is_buffering = (not user_paused) and (
+        mp.get_property_bool("paused-for-cache", false)
+        or mp.get_property_bool("core-idle", false)
+        or raw_stalled
+    )
+    local is_actively_playing = (not user_paused) and (not is_buffering)
+    local should_advance = is_actively_playing or (is_buffering and #state.dmActive > 0)
+
+    -- 发射时钟：仅在真正流畅播放时按单调墙钟推进；缓冲期间停发新弹幕（零剧透不丢弹幕）
     local t = raw_t
-    if paused or state.dmAnchorPos < 0 then
+    if (not is_actively_playing) or state.dmAnchorPos < 0 then
         state.dmAnchorPos = raw_t
         state.dmAnchorWall = now_wall
         t = raw_t
@@ -494,17 +516,29 @@ local function render_danmaku()
         end
     end
 
-    -- 暂停且参数/时间/窗口尺寸无变化时跳过重绘，零空转 CPU/GPU 消耗
+    -- 运动时钟：正常播放或缓冲期仍有在屏弹幕时匀速推进，让在飞弹幕平滑飘出屏幕
+    if should_advance then
+        if (state.dmLastFrameWall or 0) > 0 then
+            local dt = clamp(now_wall - state.dmLastFrameWall, 0, 0.1)
+            state.dmRenderClock = (state.dmRenderClock or 0) + dt * play_rate
+        end
+        state.dmLastFrameWall = now_wall
+    else
+        state.dmLastFrameWall = 0
+    end
+    local rc = state.dmRenderClock or 0
+
+    -- 暂停或无在飞弹幕且参数/时间/窗口尺寸无变化时跳过重绘，零空转 CPU/GPU 消耗
     local render_sig = string.format(
-        "%d|%.3f|%dx%d|%.2f|%.2f|%.2f|%.2f|%d",
-        paused and 1 or 0, t, osd_w, osd_h,
+        "%d|%.3f|%.3f|%dx%d|%.2f|%.2f|%.2f|%.2f|%d",
+        should_advance and 1 or 0, t, rc, osd_w, osd_h,
         state.dmPrefs.font_scale or 1.0,
         state.dmPrefs.speed or 1.0,
         state.dmPrefs.opacity or 0.8,
         state.dmPrefs.area or 0.5,
         #state.dmActive
     )
-    if paused and render_sig == state.dmLastRenderSig then
+    if (not should_advance) and render_sig == state.dmLastRenderSig then
         return
     end
     state.dmLastRenderSig = render_sig
@@ -513,6 +547,7 @@ local function render_danmaku()
     if state.dmLastPos < 0 or math.abs(t - state.dmLastPos) > 2.5 or t < state.dmLastPos - 0.3 then
         state.dmActive = {}
         state.dmNextLane = 0
+        state.dmLastFrameWall = should_advance and now_wall or 0
         state.dmCursor = dm_binary_search(state.dmItems, math.max(0, t - 0.1))
     end
     state.dmLastPos = t
@@ -527,7 +562,7 @@ local function render_danmaku()
     local lane_count = math.max(1, math.floor(area_h / line_h))
     local h_gap = math.max(16, math.floor(font_px * 0.7))
 
-    if not paused then
+    if is_actively_playing then
         local speed_mul = clamp(state.dmPrefs.speed or 1.0, 0.5, 2.0)
         local scroll_dur = 8.4 / (speed_mul * play_rate)
         local fixed_dur = 4.2 / play_rate
@@ -553,7 +588,7 @@ local function render_danmaku()
                         for i = #state.dmActive, 1, -1 do
                             local o = state.dmActive[i]
                             if o.mode == 1 and o.lane == lane then
-                                local el = t - o.start_t
+                                local el = rc - o.spawn_clock
                                 local o_spd = (osd_w + o.w) / o.dur
                                 local o_right = osd_w - o_spd * el + o.w
                                 if o_right + h_gap > osd_w then
@@ -579,7 +614,7 @@ local function render_danmaku()
                         local occ = false
                         for j = 1, #state.dmActive do
                             local o = state.dmActive[j]
-                            if o.mode == mode and o.lane == tl and (t - o.start_t) < o.dur then
+                            if o.mode == mode and o.lane == tl and (rc - o.spawn_clock) < o.dur then
                                 occ = true
                                 break
                             end
@@ -596,7 +631,7 @@ local function render_danmaku()
                         text = esc_ass(txt),
                         mode = mode,
                         bgr = dm_rgb_to_bgr_hex(it[3]),
-                        start_t = t,
+                        spawn_clock = rc,
                         dur = (mode == 1) and scroll_dur or fixed_dur,
                         w = tw,
                         lane = chosen,
@@ -614,7 +649,7 @@ local function render_danmaku()
     local next_active = {}
     for i = 1, #state.dmActive do
         local cm = state.dmActive[i]
-        local el = t - cm.start_t
+        local el = rc - cm.spawn_clock
         if el >= 0 and el <= cm.dur then
             local keep = true
             local x = 0

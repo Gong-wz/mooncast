@@ -12,7 +12,7 @@ interface ActiveComment {
   text: string;
   mode: number; // 1=scroll, 4=bottom, 5=top
   color: string;
-  startTime: number;
+  spawnClock: number;
   duration: number;
   width: number;
   lane: number;
@@ -61,6 +61,11 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
   const lastItemsRef = useRef<CompactDanmakuItem[]>(items);
   const anchorVideoRef = useRef<number>(-1);
   const anchorWallRef = useRef<number>(0);
+  const renderClockRef = useRef<number>(0);
+  const lastFrameWallRef = useRef<number>(0);
+  const bufferingRef = useRef<boolean>(false);
+  const lastRawTRef = useRef<number>(-1);
+  const lastRawMoveWallRef = useRef<number>(0);
   const lastDrawSigRef = useRef<string>('');
   const nextLaneRef = useRef<number>(0);
 
@@ -75,6 +80,9 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       activeRef.current = [];
       lastVideoTimeRef.current = -1;
       anchorVideoRef.current = -1;
+      lastFrameWallRef.current = 0;
+      lastRawTRef.current = -1;
+      lastRawMoveWallRef.current = 0;
       lastDrawSigRef.current = '';
       nextLaneRef.current = 0;
       const v = videoRef.current;
@@ -122,11 +130,25 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       activeRef.current = [];
       lastVideoTimeRef.current = -1;
       anchorVideoRef.current = -1;
+      lastFrameWallRef.current = 0;
+      lastRawTRef.current = -1;
+      lastRawMoveWallRef.current = 0;
+      bufferingRef.current = false;
       lastDrawSigRef.current = '';
       nextLaneRef.current = 0;
     };
+    const onWaiting = () => {
+      bufferingRef.current = true;
+    };
+    const onPlaying = () => {
+      bufferingRef.current = false;
+    };
     const videoEl = videoRef.current;
     videoEl?.addEventListener('seeked', onSeekClear);
+    videoEl?.addEventListener('waiting', onWaiting);
+    videoEl?.addEventListener('stalled', onWaiting);
+    videoEl?.addEventListener('playing', onPlaying);
+    videoEl?.addEventListener('canplay', onPlaying);
 
     const renderFrame = () => {
       rafId = requestAnimationFrame(renderFrame);
@@ -153,12 +175,23 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
 
       const rawT = (v.currentTime || 0) - offsetRef.current;
       const nowWall = performance.now() / 1000;
-      const isPlaying = !v.paused && !v.ended && v.readyState >= 2;
+      const userPaused = v.paused || v.ended;
       const rateMul = Math.max(0.5, Math.min(2.5, v.playbackRate || 1.0));
 
-      // 单调墙钟平滑插值：彻底消除 Safari HLS / 120Hz 屏幕下 video.currentTime 阶梯微抖
+      if (Math.abs(rawT - lastRawTRef.current) > 0.001) {
+        lastRawTRef.current = rawT;
+        lastRawMoveWallRef.current = nowWall;
+      } else if (lastRawMoveWallRef.current <= 0) {
+        lastRawMoveWallRef.current = nowWall;
+      }
+      const rawStalled = !userPaused && nowWall - lastRawMoveWallRef.current > 0.35;
+      const isBuffering = !userPaused && (bufferingRef.current || v.readyState < 3 || rawStalled);
+      const isActivelyPlaying = !userPaused && !isBuffering;
+      const shouldAdvance = isActivelyPlaying || (isBuffering && activeRef.current.length > 0);
+
+      // 发射时钟：仅在真正流畅播放时按单调墙钟推进；缓冲期间停发新弹幕（零剧透不丢弹幕）
       let t = rawT;
-      if (!isPlaying || anchorVideoRef.current < 0) {
+      if (!isActivelyPlaying || anchorVideoRef.current < 0) {
         anchorVideoRef.current = rawT;
         anchorWallRef.current = nowWall;
         t = rawT;
@@ -173,9 +206,21 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
         }
       }
 
-      // 暂停且样式/尺寸/时间未变时跳过重绘，零闲置 GPU 消耗
-      const drawSig = `${isPlaying ? 1 : 0}|${t.toFixed(3)}|${cssW}x${cssH}|${p.font_scale}|${p.speed}|${p.opacity}|${p.area}|${activeRef.current.length}`;
-      if (!isPlaying && drawSig === lastDrawSigRef.current) {
+      // 运动时钟：正常播放或缓冲期间有在屏弹幕时匀速推进，让在飞弹幕平滑飘出屏幕
+      if (shouldAdvance) {
+        if (lastFrameWallRef.current > 0) {
+          const dt = Math.max(0, Math.min(0.1, nowWall - lastFrameWallRef.current));
+          renderClockRef.current += dt * rateMul;
+        }
+        lastFrameWallRef.current = nowWall;
+      } else {
+        lastFrameWallRef.current = 0;
+      }
+      const rc = renderClockRef.current;
+
+      // 暂停或无在飞弹幕且样式/尺寸/时间未变时跳过重绘，零闲置 GPU 消耗
+      const drawSig = `${shouldAdvance ? 1 : 0}|${t.toFixed(3)}|${rc.toFixed(3)}|${cssW}x${cssH}|${p.font_scale}|${p.speed}|${p.opacity}|${p.area}|${activeRef.current.length}`;
+      if (!shouldAdvance && drawSig === lastDrawSigRef.current) {
         return;
       }
       lastDrawSigRef.current = drawSig;
@@ -186,6 +231,7 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       if (lastT < 0 || Math.abs(t - lastT) > 2.5 || t < lastT - 0.3) {
         activeRef.current = [];
         nextLaneRef.current = 0;
+        lastFrameWallRef.current = shouldAdvance ? nowWall : 0;
         cursorRef.current = binarySearchFirst(curItems, Math.max(0, t - 0.1));
       }
       lastVideoTimeRef.current = t;
@@ -207,8 +253,8 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       ctx.textBaseline = 'top';
       ctx.globalAlpha = Math.max(0.2, Math.min(1, p.opacity ?? 0.8));
 
-      // 仅在播放态发射新弹幕（暂停时保持画面静止）
-      if (isPlaying) {
+      // 仅在流畅播放（非暂停、非缓冲）时发射新弹幕
+      if (isActivelyPlaying) {
         const speedMul = Math.max(0.5, Math.min(2.0, p.speed || 1.0));
         const scrollDur = 8.2 / (speedMul * rateMul);
         const fixedDur = 4.2 / rateMul;
@@ -238,7 +284,7 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
               for (let i = list.length - 1; i >= 0; i--) {
                 const other = list[i];
                 if (other.mode !== 1 || other.lane !== lane) continue;
-                const elapsed = t - other.startTime;
+                const elapsed = rc - other.spawnClock;
                 const otherSpeed = (cssW + other.width) / other.duration;
                 const otherRight = cssW - otherSpeed * elapsed + other.width;
                 // 1) 右边界必须已完全进入屏幕并留出安全间隙
@@ -268,7 +314,7 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
             for (let lane = 0; lane < laneCount; lane++) {
               const targetLane = mode === 4 ? laneCount - 1 - lane : lane;
               const occupied = list.some(
-                (o) => o.mode === mode && o.lane === targetLane && t - o.startTime < o.duration
+                (o) => o.mode === mode && o.lane === targetLane && rc - o.spawnClock < o.duration
               );
               if (!occupied) {
                 chosenLane = targetLane;
@@ -283,7 +329,7 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
             text,
             mode,
             color: rgbIntToHex(item[2]),
-            startTime: t,
+            spawnClock: rc,
             duration: mode === 1 ? scrollDur : fixedDur,
             width,
             lane: chosenLane,
@@ -300,7 +346,7 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
 
       for (let i = 0; i < activeRef.current.length; i++) {
         const cm = activeRef.current[i];
-        const elapsed = t - cm.startTime;
+        const elapsed = rc - cm.spawnClock;
         if (elapsed < 0 || elapsed > cm.duration) continue;
 
         let x = 0;
@@ -333,6 +379,10 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       cancelAnimationFrame(rafId);
       ro?.disconnect();
       videoEl?.removeEventListener('seeked', onSeekClear);
+      videoEl?.removeEventListener('waiting', onWaiting);
+      videoEl?.removeEventListener('stalled', onWaiting);
+      videoEl?.removeEventListener('playing', onPlaying);
+      videoEl?.removeEventListener('canplay', onPlaying);
     };
   }, [prefs.enabled, videoRef]);
 

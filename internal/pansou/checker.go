@@ -500,8 +500,11 @@ func (c *QuarkLinkChecker) checkOneWithMetaUncached(ctx context.Context, pwdID, 
 	}
 	// 1. 顶层全是普通非视频文件（无子目录、无视频）→ 明确不含视频，直接剔除
 	// 2. 整份分享总大小 < 30MB 且顶层无视频文件（电子书合集/广告二维码/空文件夹等）→ 直接剔除
+	// 3. 整份分享仅有空子目录套娃（AllFileNum > 0 且 FileOnlyNum == 0 且顶层无视频）→ 零额外请求直接剔除
 	const minVideoShareBytes = 30 * 1024 * 1024
-	if (!hasDir && !hasVideo) || (!hasVideo && effectiveSize > 0 && effectiveSize < minVideoShareBytes) {
+	if (!hasDir && !hasVideo) ||
+		(!hasVideo && effectiveSize > 0 && effectiveSize < minVideoShareBytes) ||
+		(!hasVideo && share.AllFileNum > 0 && share.FileOnlyNum == 0) {
 		reason := "分享内不含可播放视频文件"
 		c.setCached(pwdID, password, checkStateBad, reason)
 		return checkStateBad, reason, 0, 0

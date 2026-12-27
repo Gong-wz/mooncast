@@ -129,9 +129,33 @@ func (f *Facade) SetCircuitBreaker(cb *quark.CircuitBreaker) {
 }
 
 func (f *Facade) MarkLinkInvalid(rawURL, password, reason string) {
+	if f == nil {
+		return
+	}
 	if f.checker != nil {
 		f.checker.MarkInvalid(rawURL, password, reason)
 	}
+	targetKey := canonicalQuarkKey(rawURL)
+	trimURL := strings.TrimSpace(rawURL)
+	if targetKey == "" && trimURL == "" {
+		return
+	}
+	f.poolMu.Lock()
+	for _, pool := range f.pools {
+		if pool == nil || len(pool.items) == 0 {
+			continue
+		}
+		kept := pool.items[:0]
+		for _, it := range pool.items {
+			if (targetKey != "" && canonicalQuarkKey(it.URL) == targetKey) ||
+				(trimURL != "" && strings.TrimSpace(it.URL) == trimURL) {
+				continue
+			}
+			kept = append(kept, it)
+		}
+		pool.items = kept
+	}
+	f.poolMu.Unlock()
 }
 
 // defaultExcludedNonQuarkPlugins 列出源码证实 100% 仅产非夸克链接（纯磁力 BT / 天翼 / UC）的插件，默认跳过以避免无效超时拖慢冷搜。

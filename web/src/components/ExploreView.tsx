@@ -376,7 +376,11 @@ function appendUniqueItems(prev: SearchItem[], incoming: SearchItem[]): SearchIt
     seen.add(it.url);
     fresh.push(it);
   }
-  return fresh.length > 0 ? [...prev, ...fresh] : prev;
+  if (fresh.length === 0) return prev;
+  const merged = [...prev, ...fresh];
+  // 跨页合并时保持「已验活」始终稳定置顶，避免自动补齐后已验活条目夹在中间
+  merged.sort((a, b) => (b.verified ? 1 : 0) - (a.verified ? 1 : 0));
+  return merged;
 }
 
 function mergeBatchStats(
@@ -1147,6 +1151,8 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
           return sz > 0 && sz <= FIFTEEN_GB_BYTES;
         })
         .sort((a, b) => {
+          const vDiff = (b.verified ? 1 : 0) - (a.verified ? 1 : 0);
+          if (vDiff !== 0) return vDiff;
           const sa = getPlayableSizeBytes(a);
           const sb = getPlayableSizeBytes(b);
           const aReasonable = sa >= TWO_HUNDRED_MB_BYTES ? 0 : 1;
@@ -1159,7 +1165,11 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
     if (resultFilter === '4k') {
       return items
         .filter((it) => /4k|2160p|高码/i.test(searchText(it)))
-        .sort((a, b) => getSortTotalBytes(b) - getSortTotalBytes(a));
+        .sort((a, b) => {
+          const vDiff = (b.verified ? 1 : 0) - (a.verified ? 1 : 0);
+          if (vDiff !== 0) return vDiff;
+          return getSortTotalBytes(b) - getSortTotalBytes(a);
+        });
     }
 
     if (resultFilter === 'dolby') {
@@ -1167,9 +1177,11 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
     }
 
     if (resultFilter === 'latest') {
-      return [...items].sort(
-        (a, b) => parseSearchDatetimeMs(b.datetime) - parseSearchDatetimeMs(a.datetime)
-      );
+      return [...items].sort((a, b) => {
+        const vDiff = (b.verified ? 1 : 0) - (a.verified ? 1 : 0);
+        if (vDiff !== 0) return vDiff;
+        return parseSearchDatetimeMs(b.datetime) - parseSearchDatetimeMs(a.datetime);
+      });
     }
 
     return items;

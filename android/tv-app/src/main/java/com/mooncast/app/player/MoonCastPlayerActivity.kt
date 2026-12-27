@@ -192,7 +192,8 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
         danmakuOverlay?.bindPlaybackProviders(
             positionMs = { engine?.getCurrentPositionMs() ?: 0L },
             isPlaying = { engine?.isPlaying() ?: false },
-            playbackSpeed = { engine?.getSpeed() ?: 1.0f }
+            playbackSpeed = { engine?.getSpeed() ?: 1.0f },
+            isBuffering = { roomBuffering }
         )
 
         inflateHud()
