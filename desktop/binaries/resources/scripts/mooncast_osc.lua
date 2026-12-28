@@ -103,7 +103,7 @@ local state = {
     resetPosPending = false,
     spinnerTimer = nil,
     episodeScrollAuto = false,
-    episodeVisibleRows = 10,
+    episodeVisibleRows = 7,
     pendingClick = nil,
     clickTimer = nil,
     lastClickUp = 0,
@@ -1344,7 +1344,7 @@ local function render_sub_popover(ass, dock_y, osd_w)
     end
 end
 
-local function render_simple_popover(ass, dock_y, osd_w)
+local function render_simple_popover(ass, dock_y, osd_w, osd_h)
     local items = get_simple_drawer_items()
     local is_ep_list = (state.drawer == "episodes")
     local pw = S(is_ep_list and 420 or ((state.drawer == "speed") and 156 or ((state.drawer == "qualities") and 228 or 300)))
@@ -1353,7 +1353,12 @@ local function render_simple_popover(ass, dock_y, osd_w)
 
     local row_step = S(36)
     local row_h = S(32)
-    local max_rows = math.max(3, math.floor((dock_y - S(116)) / row_step))
+    local max_rows
+    if is_ep_list then
+        max_rows = clamp(math.floor(((osd_h or 648) * 0.50 - S(68)) / row_step), 3, 8)
+    else
+        max_rows = math.max(3, math.floor((dock_y - S(116)) / row_step))
+    end
     if is_ep_list then
         state.episodeVisibleRows = max_rows
         if state.episodeScrollAuto then
@@ -1797,7 +1802,7 @@ local function render_inner()
         elseif state.drawer == "danmaku" then
             render_danmaku_popover(ass, dock_y, osd_w)
         elseif state.drawer then
-            render_simple_popover(ass, dock_y, osd_w)
+            render_simple_popover(ass, dock_y, osd_w, osd_h)
         end
     end
 
