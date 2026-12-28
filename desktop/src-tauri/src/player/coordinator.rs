@@ -982,8 +982,13 @@ impl PlaybackSessionCoordinator {
                 }
             }));
 
-            // 3b. Backfill sibling episodes from share folder when launched with <= 1 episode
-            if args.episodes.len() <= 1 {
+            // 3b. Backfill sibling episodes from share folder when launched without full share_fid mapping
+            let needs_backfill = args.episodes.is_empty()
+                || args
+                    .episodes
+                    .iter()
+                    .all(|e| e.share_fid.as_deref().unwrap_or("").trim().is_empty());
+            if needs_backfill {
                 if let Some(share_url) = args.share_url.clone().filter(|s| !s.trim().is_empty()) {
                     let api_bf = self.api.clone();
                     let diag_bf = self.diag.clone();
@@ -1011,14 +1016,33 @@ impl PlaybackSessionCoordinator {
                         if videos.len() <= 1 {
                             return;
                         }
-                        let (cur_name, cur_fid, cur_share_fid) = {
+                        let (cur_name, cur_fid, cur_share_fid, saved_fids_by_name, existing_len) = {
                             let st = state_bf.read().await;
                             let eps = episodes_bf.read().await;
-                            if !st.active || eps.len() > 1 {
+                            let already_has_share_fid = eps
+                                .iter()
+                                .any(|e| !e.share_fid.as_deref().unwrap_or("").trim().is_empty());
+                            if !st.active || already_has_share_fid {
                                 return;
                             }
-                            let ep0 = eps.first();
-                            let name = ep0
+                            let mut saved_map = std::collections::HashMap::new();
+                            for e in eps.iter() {
+                                let efid = e.fid.trim();
+                                if efid.is_empty() {
+                                    continue;
+                                }
+                                let key = e
+                                    .file_name
+                                    .as_deref()
+                                    .unwrap_or(&e.name)
+                                    .trim()
+                                    .to_lowercase();
+                                if !key.is_empty() {
+                                    saved_map.entry(key).or_insert_with(|| efid.to_string());
+                                }
+                            }
+                            let ep_cur = eps.get(st.current_index).or_else(|| eps.first());
+                            let name = ep_cur
                                 .and_then(|e| e.file_name.as_deref())
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
@@ -1030,7 +1054,7 @@ impl PlaybackSessionCoordinator {
                                         st.episode_name.clone()
                                     }
                                 });
-                            let sfid = ep0
+                            let sfid = ep_cur
                                 .and_then(|e| e.share_fid.as_deref())
                                 .unwrap_or("")
                                 .trim()
@@ -1040,7 +1064,7 @@ impl PlaybackSessionCoordinator {
                             } else {
                                 fallback_fid_bf
                             };
-                            (name, active_fid, sfid)
+                            (name, active_fid, sfid, saved_map, eps.len())
                         };
                         let dir_of = |rel: &str| -> String {
                             rel.rsplit_once('/')
@@ -1061,21 +1085,41 @@ impl PlaybackSessionCoordinator {
                             .filter(|v| dir_of(&v.rel_path) == matched_dir)
                             .cloned()
                             .collect();
-                        let chosen = if same_dir.is_empty() { videos } else { same_dir };
-                        if chosen.len() <= 1 {
+                        let same_dir_names: std::collections::HashSet<String> = same_dir
+                            .iter()
+                            .map(|v| v.file_name.to_lowercase())
+                            .collect();
+                        let other_dirs_overlap = videos.iter().any(|v| {
+                            dir_of(&v.rel_path) != matched_dir
+                                && same_dir_names.contains(&v.file_name.to_lowercase())
+                        });
+                        let mut chosen = if !other_dirs_overlap {
+                            let mut all_v = videos;
+                            all_v.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+                            all_v
+                        } else if same_dir.is_empty() {
+                            videos
+                        } else {
+                            same_dir
+                        };
+                        if chosen.len() <= 1 && chosen.len() <= existing_len {
                             return;
                         }
                         let rebuilt: Vec<PlayerEpisodeArg> = chosen
-                            .into_iter()
+                            .drain(..)
                             .map(|sf| {
                                 let is_cur = (!cur_share_fid.is_empty() && sf.fid == cur_share_fid)
                                     || (!cur_name.is_empty() && sf.file_name == cur_name);
+                                let preserved_fid = if is_cur {
+                                    cur_fid.clone()
+                                } else {
+                                    saved_fids_by_name
+                                        .get(&sf.file_name.to_lowercase())
+                                        .cloned()
+                                        .unwrap_or_default()
+                                };
                                 PlayerEpisodeArg {
-                                    fid: if is_cur {
-                                        cur_fid.clone()
-                                    } else {
-                                        String::new()
-                                    },
+                                    fid: preserved_fid,
                                     share_fid: Some(sf.fid),
                                     name: sf.file_name.clone(),
                                     file_name: Some(sf.file_name),
@@ -1087,11 +1131,20 @@ impl PlaybackSessionCoordinator {
                             .collect();
                         let matched_idx = rebuilt
                             .iter()
-                            .position(|e| !e.fid.is_empty())
+                            .position(|e| {
+                                (!cur_share_fid.is_empty()
+                                    && e.share_fid.as_deref() == Some(cur_share_fid.as_str()))
+                                    || (!cur_name.is_empty()
+                                        && e.file_name.as_deref() == Some(cur_name.as_str()))
+                                    || (!cur_fid.is_empty() && e.fid == cur_fid)
+                            })
                             .unwrap_or(0);
                         {
                             let mut eps = episodes_bf.write().await;
-                            if eps.len() > 1 {
+                            if eps
+                                .iter()
+                                .any(|e| !e.share_fid.as_deref().unwrap_or("").trim().is_empty())
+                            {
                                 return;
                             }
                             *eps = rebuilt.clone();

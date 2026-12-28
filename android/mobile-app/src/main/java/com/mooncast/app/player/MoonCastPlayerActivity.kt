@@ -433,12 +433,16 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
     }
 
     private fun backfillShareEpisodesIfNeeded() {
-        if (launchArgs.mode != "preview" || episodeList.size > 1 || launchArgs.shareUrl.isBlank()) return
+        val hasShareFid = episodeList.any { it.shareFid.isNotBlank() }
+        if (launchArgs.mode != "preview" || hasShareFid || launchArgs.shareUrl.isBlank()) return
         lifecycleScope.launch {
             val allFiles = runCatching { api.inspectShare(launchArgs.shareUrl, launchArgs.sharePwd) }
                 .getOrNull().orEmpty()
             val videos = allFiles.filter { it.isVideo }
             if (videos.size <= 1) return@launch
+            val savedFidsByName = episodeList
+                .filter { it.fid.isNotBlank() && it.fileName.isNotBlank() }
+                .associate { it.fileName.lowercase() to it.fid }
             val curName = episodeList.getOrNull(currentIndex)?.fileName
                 ?.ifBlank { currentEpisodeName }
                 ?.ifBlank { playInfo?.fileName.orEmpty() }
@@ -451,17 +455,29 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
             }?.relPath?.substringBeforeLast('/', "")
                 ?: videos.first().relPath.substringBeforeLast('/', "")
             val sameDir = videos.filter { it.relPath.substringBeforeLast('/', "") == matchedDir }
-            val chosen = if (sameDir.isNotEmpty()) sameDir else videos
+            val sameDirNames = sameDir.map { it.fileName.lowercase() }.toSet()
+            val otherDirsHaveOverlap = videos.any {
+                it.relPath.substringBeforeLast('/', "") != matchedDir &&
+                    it.fileName.lowercase() in sameDirNames
+            }
+            val chosen = if (!otherDirsHaveOverlap) {
+                videos.sortedBy { it.relPath }
+            } else if (sameDir.isNotEmpty()) {
+                sameDir
+            } else {
+                videos
+            }
             if (chosen.size <= 1) return@launch
 
-            if (episodeList.size > 1) return@launch
+            if (episodeList.any { it.shareFid.isNotBlank() }) return@launch
             val activeFid = currentFid.ifBlank { launchArgs.fid }
             val rebuilt = chosen.map { sf ->
                 val isCurrent = curName.isNotBlank() &&
                     (sf.fileName.equals(curName, ignoreCase = true) ||
                         (normCurName.isNotBlank() && normalizeEpisodeName(sf.fileName) == normCurName))
+                val preservedFid = if (isCurrent) activeFid else savedFidsByName[sf.fileName.lowercase()].orEmpty()
                 PlayerEpisodeArg(
-                    fid = if (isCurrent) activeFid else "",
+                    fid = preservedFid,
                     title = sf.fileName,
                     fileName = sf.fileName,
                     episodeName = sf.fileName,

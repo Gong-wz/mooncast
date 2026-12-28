@@ -70,8 +70,17 @@ export async function resolveHistoryTheaterInput(
       const dir = matched ? parentDirOf(matched.rel_path) : parentDirOf(videos[0].rel_path);
       const sameDirVideos = videos.filter((v) => parentDirOf(v.rel_path) === dir);
       const sameDirSubs = subs.filter((s) => parentDirOf(s.rel_path) === dir);
-      shareEpisodes = sameDirVideos.length > 0 ? sameDirVideos : videos;
-      shareSubtitles = sameDirSubs.length > 0 ? sameDirSubs : subs;
+      const sameDirNames = new Set(sameDirVideos.map((v) => (v.file_name || '').toLowerCase()));
+      const otherDirsOverlap = videos.some(
+        (v) => parentDirOf(v.rel_path) !== dir && sameDirNames.has((v.file_name || '').toLowerCase())
+      );
+      if (!otherDirsOverlap) {
+        shareEpisodes = videos;
+        shareSubtitles = subs;
+      } else {
+        shareEpisodes = sameDirVideos.length > 0 ? sameDirVideos : videos;
+        shareSubtitles = sameDirSubs.length > 0 ? sameDirSubs : subs;
+      }
     }
   }
 
