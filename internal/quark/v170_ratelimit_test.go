@@ -170,7 +170,7 @@ func TestClient_PermanentDelete_Batches50(t *testing.T) {
 	}
 }
 
-func TestClient_InspectShareFiles_AutoExpandCap50AndRateLimitAbort(t *testing.T) {
+func TestClient_InspectShareFiles_AutoExpandCap200AndDepth10(t *testing.T) {
 	var detailCalls atomic.Int32
 	c, _ := newMockQuarkClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -183,10 +183,10 @@ func TestClient_InspectShareFiles_AutoExpandCap50AndRateLimitAbort(t *testing.T)
 			detailCalls.Add(1)
 			if pdir == "0" {
 				var list []map[string]any
-				for i := 0; i < 65; i++ {
+				for i := 0; i < 215; i++ {
 					list = append(list, map[string]any{
-						"fid":       fmt.Sprintf("dir_%02d", i),
-						"file_name": fmt.Sprintf("Season_%02d", i),
+						"fid":       fmt.Sprintf("dir_%03d", i),
+						"file_name": fmt.Sprintf("Season_%03d", i),
 						"dir":       true,
 					})
 				}
@@ -205,16 +205,71 @@ func TestClient_InspectShareFiles_AutoExpandCap50AndRateLimitAbort(t *testing.T)
 		http.NotFound(w, r)
 	})
 
-	_, _, _, items, err := c.InspectShareFiles(context.Background(), "https://pan.quark.cn/s/bigpack12345", "")
+	res, err := c.InspectShareFilesDetailed(context.Background(), "https://pan.quark.cn/s/bigpack12345", "")
 	if err != nil {
-		t.Fatalf("InspectShareFiles failed: %v", err)
+		t.Fatalf("InspectShareFilesDetailed failed: %v", err)
 	}
-	// 1 次根目录 + 50 次自动展开子目录 = 51 次，后 15 个目录原样保留为文件夹条目
-	if got := detailCalls.Load(); got != 51 {
-		t.Fatalf("expected 51 detail calls (1 root + 50 capped subdirs), got %d", got)
+	// 1 次根目录 + 200 次自动展开子目录 = 201 次，后 15 个目录原样保留为文件夹条目
+	if got := detailCalls.Load(); got != 201 {
+		t.Fatalf("expected 201 detail calls (1 root + 200 capped subdirs), got %d", got)
 	}
-	if len(items) != 65 {
-		t.Fatalf("expected 50 expanded files + 15 preserved folder items = 65, got %d", len(items))
+	if !res.Truncated {
+		t.Fatalf("expected Truncated=true when >200 subdirs")
+	}
+	if len(res.Items) != 215 {
+		t.Fatalf("expected 200 expanded files + 15 preserved folder items = 215, got %d", len(res.Items))
+	}
+}
+
+func TestClient_InspectShareFilesDetailed_Depth10AndCycleProtection(t *testing.T) {
+	// 1) 10 层嵌套正常展开，11 层触发截断并保留未展开目录；2) 环形引用不无限递归
+	c, _ := newMockQuarkClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/share/sharepage/token") {
+			_, _ = w.Write([]byte(`{"status":200,"code":0,"data":{"stoken":"st1","title":"DeepPack"}}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, "/share/sharepage/detail") {
+			pdir := r.URL.Query().Get("pdir_fid")
+			switch pdir {
+			case "0":
+				_, _ = w.Write([]byte(`{"status":200,"code":0,"data":{"list":[{"fid":"d1","file_name":"L1","dir":true}]},"metadata":{"_total":1}}`))
+			case "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9":
+				lvl := pdir[1:]
+				var next int
+				_, _ = fmt.Sscanf(lvl, "%d", &next)
+				next++
+				_, _ = fmt.Fprintf(w, `{"status":200,"code":0,"data":{"list":[{"fid":"d%d","file_name":"L%d","dir":true}]},"metadata":{"_total":1}}`, next, next)
+			case "d10":
+				// depth=10 时仍可读取 d10 内部：放一个视频和一个第11层目录 + 一个回环目录 d1
+				_, _ = w.Write([]byte(`{"status":200,"code":0,"data":{"list":[{"fid":"v10","file_name":"ep10.mkv","dir":false,"file_type":1,"size":123},{"fid":"d11","file_name":"L11","dir":true},{"fid":"d1","file_name":"LoopBack","dir":true}]},"metadata":{"_total":3}}`))
+			default:
+				t.Fatalf("unexpected pdir_fid=%s (should not expand d11 or loop d1)", pdir)
+			}
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	res, err := c.InspectShareFilesDetailed(context.Background(), "https://pan.quark.cn/s/deeppack1234", "")
+	if err != nil {
+		t.Fatalf("InspectShareFilesDetailed failed: %v", err)
+	}
+	if !res.Truncated {
+		t.Fatal("expected Truncated=true due to d11 exceeding depth 10")
+	}
+	hasVideo := false
+	hasD11 := false
+	for _, it := range res.Items {
+		if it.FID == "v10" && it.IsVideo {
+			hasVideo = true
+		}
+		if it.FID == "d11" && it.IsDir {
+			hasD11 = true
+		}
+	}
+	if !hasVideo || !hasD11 {
+		t.Fatalf("expected v10 video and d11 unexpanded dir, got %+v", res.Items)
 	}
 }
 

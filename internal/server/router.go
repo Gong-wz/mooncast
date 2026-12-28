@@ -124,13 +124,13 @@ func NewRouter(h *Handler) http.Handler {
 		api.Group(func(pub chi.Router) {
 			pub.Use(h.auth.OptionalAuth)
 			pub.Get("/auth/me", h.me)
+			pub.Get("/douban/poster", h.serveDoubanPoster)
 
 			pub.Group(func(guest chi.Router) {
 				guest.Use(h.auth.RequireLoginIfEnabled)
 				guest.Get("/public/stats", h.publicStats)
 				guest.Get("/douban/home", h.doubanHome)
 				guest.Get("/douban/category", h.doubanCategory)
-				guest.Get("/douban/poster", h.serveDoubanPoster)
 				guest.Post("/logs/player", h.reportPlayerLog)
 				guest.Get("/search", h.search)
 				guest.Post("/share/inspect", h.inspectShare)

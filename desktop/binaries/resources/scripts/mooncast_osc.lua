@@ -19,6 +19,13 @@ local ui_scale = 1.0
 if not IS_WIN then
     -- Prevent macOS Cocoa window-dragging from hijacking MBTN_LEFT clicks on OSC buttons/menus
     mp.set_property_bool("window-dragging", false)
+else
+    -- Windows: keep VO window dragging available, but turn off mpv's built-in
+    -- press-and-move dragging, which hijacks OSC slider drags (volume/seek).
+    -- Window dragging is started manually via begin-vo-dragging only when the
+    -- press starts on the video area and moves past the click threshold.
+    mp.set_property_bool("window-dragging", true)
+    mp.set_property_bool("input-builtin-dragging", false)
 end
 
 local function S(n)
@@ -95,6 +102,17 @@ local state = {
     loadingText = "正在初始化播放…",
     resetPosPending = false,
     spinnerTimer = nil,
+    episodeScrollAuto = false,
+    episodeVisibleRows = 10,
+    pendingClick = nil,
+    clickTimer = nil,
+    lastClickUp = 0,
+    suppressClick = false,
+    spaceDown = false,
+    spaceLong = false,
+    spaceTimer = nil,
+    spacePrevSpeed = 1.0,
+    spacePrevPause = false,
 }
 
 local SPEEDS = { 0.5, 0.75, 1.0, 1.25, 1.5, 2.0 }
@@ -304,14 +322,9 @@ local function toggle_drawer(name)
         state.drawerScroll = 0
         if name == "episodes" and #state.episodes > 0 then
             local cur = clamp((state.currentIndex or 0) + 1, 1, #state.episodes)
-            local is_grid = #state.episodes > 6
-            if is_grid then
-                local psize = math.max(1, state.episodePageSize or 40)
-                state.episodePage = math.floor((cur - 1) / psize) + 1
-                state.episodePageAuto = true
-            else
-                state.drawerScroll = math.max(0, cur - 2)
-            end
+            local vis = math.max(3, state.episodeVisibleRows or 10)
+            state.drawerScroll = clamp(cur - math.floor(vis / 2) - 1, 0, math.max(0, #state.episodes - vis))
+            state.episodeScrollAuto = true
         elseif name == "sub" and state.subTab == "online" and #state.onlineSubs == 0 then
             mp.commandv("script-message", "mc-action", "search_online_subs", "")
         elseif name == "danmaku" and state.dmTab == "switch" and not state.dmSearchDone then
@@ -1333,194 +1346,25 @@ end
 
 local function render_simple_popover(ass, dock_y, osd_w)
     local items = get_simple_drawer_items()
-    local is_ep_grid = (state.drawer == "episodes" and #items > 6)
-    local pw = S(is_ep_grid and 504 or ((state.drawer == "speed") and 156 or ((state.drawer == "qualities") and 228 or 300)))
+    local is_ep_list = (state.drawer == "episodes")
+    local pw = S(is_ep_list and 420 or ((state.drawer == "speed") and 156 or ((state.drawer == "qualities") and 228 or 300)))
     local anchor = state.btnAnchors[state.drawer] or (osd_w - pw / 2 - S(18))
     local px = clamp(anchor - pw / 2, S(14), osd_w - pw - S(14))
 
-    if is_ep_grid then
-        local cols = 5
-        local gap = S(7)
-        local pad_x = S(14)
-        local cell_w = math.floor((pw - pad_x * 2 - gap * (cols - 1)) / cols)
-        local cell_h = S(32)
-        local row_step = cell_h + gap
-
-        -- Reserve space for header + optional range tabs + optional footer pager so the popover stays compact.
-        local avail_h = math.max(S(180), dock_y - S(72))
-        local max_page_rows = clamp(math.floor((avail_h - S(116)) / row_step), 4, 8)
-        local page_size = cols * max_page_rows
-        state.episodePageSize = page_size
-        local total_pages = math.max(1, math.ceil(#items / page_size))
-        local cur_ep_idx = clamp((state.currentIndex or 0) + 1, 1, #items)
-        local cur_ep_page = math.floor((cur_ep_idx - 1) / page_size) + 1
-
-        if state.episodePageAuto then
-            state.episodePage = cur_ep_page
-            state.episodePageAuto = false
-        end
-        state.episodePage = clamp(state.episodePage or 1, 1, total_pages)
-
-        local page_start = (state.episodePage - 1) * page_size + 1
-        local page_end = math.min(#items, state.episodePage * page_size)
-        local page_count = page_end - page_start + 1
-        local visible_rows = math.min(max_page_rows, math.max(1, math.ceil(page_count / cols)))
-
-        local has_pager = total_pages > 1
-        local header_h = S(38)
-        local tabs_h = has_pager and S(34) or 0
-        local footer_h = has_pager and S(36) or S(10)
-        local ph = header_h + tabs_h + visible_rows * row_step + footer_h
-        local py = math.max(S(52), dock_y - ph - S(10))
-
-        draw_card(ass, px, py, pw, ph, C.CARD_BG, "14", S(14), "D8")
-        add_hitbox("popover_bg", px, py, px + pw, py + ph, function() end)
-
-        -- Header: title + optional "定位当前" + close ×
-        draw_text(ass, px + pad_x, py + S(20), 4, 14, C.WHITE, string.format("选集 (%d)", #state.episodes), true)
-        local close_x1, close_y1, close_x2, close_y2 = px + pw - S(34), py + S(7), px + pw - S(8), py + S(31)
-        draw_text(ass, px + pw - S(21), py + S(20), 5, 14, is_hovered(close_x1, close_y1, close_x2, close_y2) and C.WHITE or C.MUTED, "×", true)
-        add_hitbox("ep_close", close_x1, close_y1, close_x2, close_y2, function()
-            state.drawer = nil
-            render()
-        end)
-
-        if has_pager then
-            local loc_w, loc_h = S(66), S(24)
-            local loc_x = close_x1 - loc_w - S(6)
-            local loc_y = py + S(8)
-            local on_cur = (state.episodePage == cur_ep_page)
-            local hov_loc = is_hovered(loc_x, loc_y, loc_x + loc_w, loc_y + loc_h)
-            draw_rect(ass, loc_x, loc_y, loc_w, loc_h, on_cur and C.BLUE or C.PILL_BG, on_cur and "30" or (hov_loc and "C0" or "E2"), S(6))
-            draw_text(ass, loc_x + loc_w / 2, loc_y + loc_h / 2, 5, 11, on_cur and C.WHITE or C.SILVER, "定位当前", on_cur)
-            add_hitbox("ep_locate_cur", loc_x, loc_y, loc_x + loc_w, loc_y + loc_h, function()
-                state.episodePage = cur_ep_page
-                render()
-            end)
-
-            -- Range tabs bar (up to 6 visible range pills; >6 pages adds ‹ / › tab window arrows)
-            local tab_y = py + header_h
-            local tab_h = S(26)
-            local bar_x = px + pad_x
-            local bar_w = pw - pad_x * 2
-            local show_arrows = total_pages > 6
-            local arrow_w = show_arrows and S(24) or 0
-            local inner_x = bar_x + (show_arrows and (arrow_w + S(4)) or 0)
-            local inner_w = bar_w - (show_arrows and (arrow_w * 2 + S(8)) or 0)
-            local max_tabs = show_arrows and 5 or total_pages
-            local tab_start = 1
-            if show_arrows then
-                tab_start = clamp(state.episodePage - math.floor(max_tabs / 2), 1, total_pages - max_tabs + 1)
-            end
-            local tab_end = math.min(total_pages, tab_start + max_tabs - 1)
-            local tab_count = tab_end - tab_start + 1
-            local tab_gap = S(5)
-            local tab_w = math.floor((inner_w - tab_gap * (tab_count - 1)) / tab_count)
-
-            if show_arrows then
-                local can_l = state.episodePage > 1
-                local hov_l = can_l and is_hovered(bar_x, tab_y, bar_x + arrow_w, tab_y + tab_h)
-                draw_rect(ass, bar_x, tab_y, arrow_w, tab_h, C.PILL_BG, hov_l and "C0" or "E6", S(6))
-                draw_text(ass, bar_x + arrow_w / 2, tab_y + tab_h / 2, 5, 13, can_l and C.WHITE or C.MUTED, "‹", true)
-                if can_l then
-                    add_hitbox("ep_tab_prev", bar_x, tab_y, bar_x + arrow_w, tab_y + tab_h, function()
-                        state.episodePage = math.max(1, state.episodePage - 1)
-                        render()
-                    end)
-                end
-
-                local rx = bar_x + bar_w - arrow_w
-                local can_r = state.episodePage < total_pages
-                local hov_r = can_r and is_hovered(rx, tab_y, rx + arrow_w, tab_y + tab_h)
-                draw_rect(ass, rx, tab_y, arrow_w, tab_h, C.PILL_BG, hov_r and "C0" or "E6", S(6))
-                draw_text(ass, rx + arrow_w / 2, tab_y + tab_h / 2, 5, 13, can_r and C.WHITE or C.MUTED, "›", true)
-                if can_r then
-                    add_hitbox("ep_tab_next", rx, tab_y, rx + arrow_w, tab_y + tab_h, function()
-                        state.episodePage = math.min(total_pages, state.episodePage + 1)
-                        render()
-                    end)
-                end
-            end
-
-            for p = tab_start, tab_end do
-                local ti = p - tab_start
-                local tx = inner_x + ti * (tab_w + tab_gap)
-                local p_from = (p - 1) * page_size + 1
-                local p_to = math.min(#items, p * page_size)
-                local active_p = (p == state.episodePage)
-                local hov_p = is_hovered(tx, tab_y, tx + tab_w, tab_y + tab_h)
-                local p_bg = active_p and C.BLUE or C.PILL_BG
-                local p_alpha = active_p and "10" or (hov_p and "C2" or "E6")
-                draw_rect(ass, tx, tab_y, tab_w, tab_h, p_bg, p_alpha, S(6))
-                draw_text(ass, tx + tab_w / 2, tab_y + tab_h / 2, 5, 11, active_p and C.WHITE or C.SILVER, string.format("%d-%d", p_from, p_to), active_p)
-                add_hitbox("ep_page_" .. p, tx, tab_y, tx + tab_w, tab_y + tab_h, function()
-                    state.episodePage = p
-                    render()
-                end)
-            end
-        end
-
-        -- Episode Grid for current page
-        local ry = py + header_h + tabs_h
-        for r = 0, visible_rows - 1 do
-            for c = 0, cols - 1 do
-                local idx = page_start + r * cols + c
-                if idx <= page_end then
-                    local item = items[idx]
-                    local cx = px + pad_x + c * (cell_w + gap)
-                    local hov = is_hovered(cx, ry, cx + cell_w, ry + cell_h)
-                    local bg = item.active and C.BLUE or C.PILL_BG
-                    local alpha = item.active and "08" or (hov and "C8" or "E4")
-                    draw_rect(ass, cx, ry, cell_w, cell_h, bg, alpha, S(7))
-                    local short_lbl = utf8_truncate(item.label, 8)
-                    draw_text(ass, cx + cell_w / 2, ry + cell_h / 2, 5, 12, C.WHITE, short_lbl, item.active)
-                    add_hitbox("popover_ep_" .. idx, cx, ry, cx + cell_w, ry + cell_h, item.action)
-                end
-            end
-            ry = ry + row_step
-        end
-
-        -- Footer pager: ‹ 上一页   第 X / N 页 · 第 A-B 集   下一页 ›
-        if has_pager then
-            local fy = py + ph - S(30)
-            local fh = S(24)
-            local pbtn_w = S(68)
-            local can_prev = state.episodePage > 1
-            local can_next = state.episodePage < total_pages
-
-            local px1 = px + pad_x
-            local hov_prev = can_prev and is_hovered(px1, fy, px1 + pbtn_w, fy + fh)
-            draw_rect(ass, px1, fy, pbtn_w, fh, C.PILL_BG, hov_prev and "C0" or "E6", S(6))
-            draw_text(ass, px1 + pbtn_w / 2, fy + fh / 2, 5, 11, can_prev and C.WHITE or C.MUTED, "‹ 上一页", false)
-            if can_prev then
-                add_hitbox("ep_prev_page", px1, fy, px1 + pbtn_w, fy + fh, function()
-                    state.episodePage = math.max(1, state.episodePage - 1)
-                    render()
-                end)
-            end
-
-            local nx1 = px + pw - pad_x - pbtn_w
-            local hov_next = can_next and is_hovered(nx1, fy, nx1 + pbtn_w, fy + fh)
-            draw_rect(ass, nx1, fy, pbtn_w, fh, C.PILL_BG, hov_next and "C0" or "E6", S(6))
-            draw_text(ass, nx1 + pbtn_w / 2, fy + fh / 2, 5, 11, can_next and C.WHITE or C.MUTED, "下一页 ›", false)
-            if can_next then
-                add_hitbox("ep_next_page", nx1, fy, nx1 + pbtn_w, fy + fh, function()
-                    state.episodePage = math.min(total_pages, state.episodePage + 1)
-                    render()
-                end)
-            end
-
-            local info = string.format("第 %d / %d 页  ·  %d-%d 集", state.episodePage, total_pages, page_start, page_end)
-            draw_text(ass, px + pw / 2, fy + fh / 2, 5, 11, C.MUTED, info, false)
-        end
-        return
-    end
-
     local row_step = S(36)
     local row_h = S(32)
-    local max_rows = math.max(3, math.floor((dock_y - S(104)) / row_step))
+    local max_rows = math.max(3, math.floor((dock_y - S(116)) / row_step))
+    if is_ep_list then
+        state.episodeVisibleRows = max_rows
+        if state.episodeScrollAuto then
+            local cur = clamp((state.currentIndex or 0) + 1, 1, math.max(1, #items))
+            state.drawerScroll = clamp(cur - math.floor(max_rows / 2) - 1, 0, math.max(0, #items - max_rows))
+            state.episodeScrollAuto = false
+        end
+    end
     local visible_rows = math.min(#items, max_rows)
-    local ph = (#items == 0) and S(92) or (visible_rows * row_step + S(46))
+    local has_ep_footer = is_ep_list and (#items > max_rows)
+    local ph = (#items == 0) and S(92) or (visible_rows * row_step + (has_ep_footer and S(68) or S(46)))
     local py = math.max(S(54), dock_y - ph - S(10))
 
     draw_card(ass, px, py, pw, ph, C.CARD_BG, "14", S(14), "D8")
@@ -1534,6 +1378,28 @@ local function render_simple_popover(ass, dock_y, osd_w)
     }
     draw_text(ass, px + S(14), py + S(21), 4, 14, C.WHITE, titles[state.drawer] or "选项", true)
 
+    if is_ep_list then
+        local close_x1, close_y1, close_x2, close_y2 = px + pw - S(34), py + S(7), px + pw - S(8), py + S(31)
+        draw_text(ass, px + pw - S(21), py + S(20), 5, 14, is_hovered(close_x1, close_y1, close_x2, close_y2) and C.WHITE or C.MUTED, "×", true)
+        add_hitbox("ep_close", close_x1, close_y1, close_x2, close_y2, function()
+            state.drawer = nil
+            render()
+        end)
+        if #items > max_rows then
+            local loc_w, loc_h = S(66), S(22)
+            local loc_x = close_x1 - loc_w - S(6)
+            local loc_y = py + S(9)
+            local hov_loc = is_hovered(loc_x, loc_y, loc_x + loc_w, loc_y + loc_h)
+            draw_rect(ass, loc_x, loc_y, loc_w, loc_h, C.PILL_BG, hov_loc and "B8" or "E0", S(6))
+            draw_text(ass, loc_x + loc_w / 2, loc_y + loc_h / 2, 5, 11, C.SILVER, "定位当前", false)
+            add_hitbox("ep_locate_cur", loc_x, loc_y, loc_x + loc_w, loc_y + loc_h, function()
+                local cur = clamp((state.currentIndex or 0) + 1, 1, math.max(1, #items))
+                state.drawerScroll = clamp(cur - math.floor(max_rows / 2) - 1, 0, math.max(0, #items - max_rows))
+                render()
+            end)
+        end
+    end
+
     if #items == 0 then
         draw_text(ass, px + pw / 2, py + S(58), 5, 13, C.MUTED, "暂无可选项", false)
         return
@@ -1542,18 +1408,24 @@ local function render_simple_popover(ass, dock_y, osd_w)
     local start_i = clamp(state.drawerScroll + 1, 1, math.max(1, #items - max_rows + 1))
     local end_i = math.min(#items, start_i + max_rows - 1)
     local ry = py + S(38)
+    local max_lbl_chars = is_ep_list and 36 or 24
     for i = start_i, end_i do
         local item = items[i]
         local hov = is_hovered(px + S(8), ry, px + pw - S(8), ry + row_h)
         local bg = item.active and C.BLUE or C.PILL_BG
         local alpha = item.active and "08" or (hov and "C8" or "E8")
         draw_rect(ass, px + S(8), ry, pw - S(16), row_h, bg, alpha, S(8))
-        draw_text(ass, px + S(16), ry + row_h / 2, 4, 13, C.WHITE, utf8_truncate(item.label, 24), item.active)
+        draw_text(ass, px + S(16), ry + row_h / 2, 4, 13, C.WHITE, utf8_truncate(item.label, max_lbl_chars), item.active)
         if item.active then
             draw_text(ass, px + pw - S(16), ry + row_h / 2, 6, 13, C.WHITE, "✓", true)
         end
         add_hitbox("popover_item_" .. i, px + S(8), ry, px + pw - S(8), ry + row_h, item.action)
         ry = ry + row_step
+    end
+
+    if has_ep_footer then
+        local info = string.format("第 %d-%d / 共 %d 集  ·  滚轮翻页", start_i, end_i, #items)
+        draw_text(ass, px + pw / 2, py + ph - S(14), 5, 11, C.MUTED, info, false)
     end
 end
 
@@ -2036,6 +1908,16 @@ end)
 mp.add_forced_key_binding("MOUSE_MOVE", "mc-mouse-move", function()
     local mx, my = mp.get_mouse_pos()
     state.hoverX, state.hoverY = mx or -1, my or -1
+    if state.pendingClick and mx and my then
+        local dx = mx - state.pendingClick.x
+        local dy = my - state.pendingClick.y
+        if dx * dx + dy * dy > 25 then
+            state.pendingClick = nil
+            if IS_WIN and not mp.get_property_bool("fullscreen", false) then
+                mp.commandv("begin-vo-dragging")
+            end
+        end
+    end
     if state.draggingSeek or state.draggingVol or state.draggingDmSlider then
         for i = #state.hitBoxes, 1, -1 do
             local hb = state.hitBoxes[i]
@@ -2052,6 +1934,28 @@ mp.add_forced_key_binding("MBTN_LEFT", "mc-mouse-click", function(tbl)
     local ev = tbl and tbl.event or "down"
     local mx, my = mp.get_mouse_pos()
     if ev == "up" then
+        if state.pendingClick then
+            local held = mp.get_time() - (state.pendingClick.time or 0)
+            state.pendingClick = nil
+            if held > 0.35 then
+                state.suppressClick = false
+                reset_hide_timer()
+                return
+            end
+            if state.suppressClick then
+                state.suppressClick = false
+            else
+                local dbl = (mp.get_property_number("input-doubleclick-time", 200) or 200) / 1000
+                state.lastClickUp = mp.get_time()
+                if state.clickTimer then state.clickTimer:kill() end
+                state.clickTimer = mp.add_timeout(dbl, function()
+                    state.clickTimer = nil
+                    mp.commandv("cycle", "pause")
+                end)
+            end
+            reset_hide_timer()
+            return
+        end
         if state.draggingSeek or state.draggingVol or state.draggingDmSlider then
             for i = #state.hitBoxes, 1, -1 do
                 local hb = state.hitBoxes[i]
@@ -2083,11 +1987,27 @@ mp.add_forced_key_binding("MBTN_LEFT", "mc-mouse-click", function(tbl)
         render()
         return
     end
-    mp.commandv("cycle", "pause")
+    local dbl = (mp.get_property_number("input-doubleclick-time", 200) or 200) / 1000
+    if state.clickTimer then
+        state.clickTimer:kill()
+        state.clickTimer = nil
+        state.suppressClick = true
+    elseif mp.get_time() - state.lastClickUp <= dbl then
+        state.suppressClick = true
+    else
+        state.suppressClick = false
+    end
+    state.pendingClick = { x = mx, y = my, time = mp.get_time() }
     reset_hide_timer()
 end, { complex = true })
 
 mp.add_forced_key_binding("MBTN_LEFT_DBL", "mc-mouse-dbl", function()
+    if state.clickTimer then
+        state.clickTimer:kill()
+        state.clickTimer = nil
+    end
+    state.pendingClick = nil
+    state.suppressClick = true
     local mx, my = mp.get_mouse_pos()
     local _, osd_h = mp.get_osd_size()
     if not my or not osd_h then return end
@@ -2106,9 +2026,50 @@ mp.add_forced_key_binding("MBTN_LEFT_DBL", "mc-mouse-dbl", function()
     end
 end)
 
+mp.add_forced_key_binding("SPACE", "mc-space", function(tbl)
+    local ev = tbl and tbl.event or "down"
+    if ev == "down" and not state.spaceDown then
+        state.spaceDown = true
+        state.spaceLong = false
+        state.spacePrevSpeed = mp.get_property_number("speed", 1.0) or 1.0
+        state.spacePrevPause = mp.get_property_bool("pause", false)
+        if state.spaceTimer then state.spaceTimer:kill() end
+        state.spaceTimer = mp.add_timeout(0.2, function()
+            state.spaceTimer = nil
+            if state.spaceDown then
+                state.spaceLong = true
+                mp.set_property_number("speed", 2.0)
+                mp.set_property_bool("pause", false)
+                show_toast("2.0x 倍速播放中")
+            end
+        end)
+    elseif ev == "up" and state.spaceDown then
+        state.spaceDown = false
+        if state.spaceTimer then
+            state.spaceTimer:kill()
+            state.spaceTimer = nil
+        end
+        if state.spaceLong then
+            state.spaceLong = false
+            mp.set_property_number("speed", state.spacePrevSpeed)
+            mp.set_property_bool("pause", state.spacePrevPause)
+        else
+            mp.commandv("cycle", "pause")
+        end
+    end
+end, { complex = true })
+
+mp.add_forced_key_binding("ENTER", "mc-enter-fullscreen", function()
+    mp.commandv("cycle", "fullscreen")
+end)
+
+mp.add_forced_key_binding("KP_ENTER", "mc-kp-enter-fullscreen", function()
+    mp.commandv("cycle", "fullscreen")
+end)
+
 mp.add_forced_key_binding("WHEEL_UP", "mc-wheel-up", function()
-    if state.drawer == "episodes" and #state.episodes > 6 then
-        state.episodePage = math.max(1, (state.episodePage or 1) - 1)
+    if state.drawer == "episodes" then
+        state.drawerScroll = math.max(0, state.drawerScroll - 3)
         render()
     elseif state.drawer then
         state.drawerScroll = math.max(0, state.drawerScroll - 1)
@@ -2121,9 +2082,9 @@ mp.add_forced_key_binding("WHEEL_UP", "mc-wheel-up", function()
 end)
 
 mp.add_forced_key_binding("WHEEL_DOWN", "mc-wheel-down", function()
-    if state.drawer == "episodes" and #state.episodes > 6 then
-        local total_pages = math.max(1, math.ceil(#state.episodes / math.max(1, state.episodePageSize or 40)))
-        state.episodePage = math.min(total_pages, (state.episodePage or 1) + 1)
+    if state.drawer == "episodes" then
+        local max_scroll = math.max(0, #state.episodes - math.max(3, state.episodeVisibleRows or 10))
+        state.drawerScroll = math.min(max_scroll, state.drawerScroll + 3)
         render()
     elseif state.drawer then
         state.drawerScroll = state.drawerScroll + 1
@@ -2172,6 +2133,15 @@ mp.register_event("playback-restart", function()
 end)
 
 mp.register_event("end-file", function()
+    if state.spaceTimer then
+        state.spaceTimer:kill()
+        state.spaceTimer = nil
+    end
+    if state.spaceLong then
+        mp.set_property_number("speed", state.spacePrevSpeed or 1.0)
+    end
+    state.spaceDown = false
+    state.spaceLong = false
     state.dmTrackId = nil
     state.userSubSid = nil
     dm_sync_fps_filter(false)

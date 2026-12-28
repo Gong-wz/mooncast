@@ -64,11 +64,19 @@
                 tools:text="账号：guest" />
 
             <Button
-                android:id="@+id/settings_lan"
+                android:id="@+id/settings_switch_account"
                 style="@style/Tv.SettingRow"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/tv_settings_row_gap"
+                android:text="切换 / 管理账号" />
+
+            <Button
+                android:id="@+id/settings_lan"
+                style="@style/Tv.SettingRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_card_spacing"
                 android:text="@string/tv_lan_push" />
 
             <Button
@@ -120,6 +128,14 @@
                     android:layout_weight="1"
                     android:text="MPV" />
             </LinearLayout>
+
+            <Button
+                android:id="@+id/settings_default_quality"
+                style="@style/Tv.SettingRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_card_spacing"
+                android:text="默认起播画质：原画 302" />
         </LinearLayout>
 
         <!-- 高级 -->
@@ -146,6 +162,22 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/tv_settings_row_gap"
                 android:text="@string/tv_hdmi_off" />
+
+            <Button
+                android:id="@+id/settings_audio_ffmpeg"
+                style="@style/Tv.SettingRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_card_spacing"
+                android:text="非直通音频解码：FFmpeg 优先（推荐）" />
+
+            <Button
+                android:id="@+id/settings_ignore_caps"
+                style="@style/Tv.SettingRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_card_spacing"
+                android:text="超规格视频兼容：关（默认）" />
 
             <Button
                 android:id="@+id/settings_threads"

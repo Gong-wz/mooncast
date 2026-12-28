@@ -107,6 +107,8 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
     private var currentIndex: Int = 0
     private var currentStreamUrl: String = ""
     private var currentQualityKey: String = "original"
+    private var sessionPreferredQuality: String = ""
+    private var blackScreenHintShown: Boolean = false
     private var currentDirectHeaders: Map<String, String> = emptyMap()
     private var playViaLocalProxy: Boolean = false
     private var retriedCurrentStream = false
@@ -250,6 +252,8 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
         aspectMode = prefs.aspectMode,
         speed = prefs.playbackSpeed,
         hdmiPassthrough = prefs.hdmiPassthrough,
+        audioPreferFfmpeg = prefs.audioPreferFfmpeg,
+        ignoreDecoderCapabilities = prefs.ignoreDecoderCapabilities,
         subtitleTextSizeSp = prefs.subtitleTextSizeSp,
         subtitleOffsetMs = prefs.subtitleOffsetMs,
         dolbyVisionPolicy = prefs.dolbyVisionPolicy,
@@ -805,11 +809,16 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
                         ?: info.original?.url.orEmpty()
                 }
                 val fallbackTc = info.transcodes.firstOrNull()?.let { pickTranscodeUrl(it) }.orEmpty()
-                val (chosenUrl, chosenQualityKey) = if (origUrl.isNotBlank()) {
+                val prefQuality = sessionPreferredQuality.ifBlank { prefs.defaultQuality }
+                val preferredTc = findPreferredTranscode(info, prefQuality)
+                val (chosenUrl, chosenQualityKey) = if (preferredTc != null) {
+                    pickTranscodeUrl(preferredTc) to preferredTc.resolution
+                } else if (origUrl.isNotBlank()) {
                     origUrl to "original"
                 } else {
                     fallbackTc to (info.transcodes.firstOrNull()?.resolution ?: "transcode")
                 }
+                blackScreenHintShown = false
                 if (chosenUrl.isBlank()) {
                     DiagnosticLog.e("play", "no playable url in PlayInfo")
                     Toast.makeText(this@MoonCastPlayerActivity, "未找到可用播放流", Toast.LENGTH_LONG).show()
@@ -1009,11 +1018,38 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
         loadEpisodeAt(index, 0L, isExplicitSwitch = true)
     }
 
+    private fun findPreferredTranscode(info: PlayInfo, prefQuality: String): com.mooncast.app.api.TranscodeStream? {
+        val norm = PrefsStore.normalizeDefaultQuality(prefQuality)
+        if (norm == "original") return null
+        val available = info.transcodes.filter { pickTranscodeUrl(it).isNotBlank() }
+        if (available.isEmpty()) return null
+        if (norm == "low") {
+            return available.firstOrNull {
+                it.resolution.contains("480", true) ||
+                    it.resolution.contains("360", true) ||
+                    it.label.contains("流畅", true)
+            } ?: available.lastOrNull()
+        }
+        val needle = when (norm) {
+            "4k" -> "4k"
+            "720p" -> "720"
+            else -> "1080"
+        }
+        return available.firstOrNull { tc ->
+            tc.resolution.contains(needle, ignoreCase = true) ||
+                tc.label.contains(needle, ignoreCase = true)
+        } ?: available.firstOrNull { tc ->
+            norm == "1080p" && (tc.resolution.contains("720", true) || tc.label.contains("720", true))
+        } ?: available.lastOrNull()
+    }
+
     private fun switchQuality(url: String, qualityKey: String) {
         if (url.isBlank()) return
         val pos = engine?.getCurrentPositionMs() ?: 0L
+        sessionPreferredQuality = PrefsStore.normalizeDefaultQuality(qualityKey)
         applyStreamSource(url, qualityKey)
         retriedCurrentStream = false
+        blackScreenHintShown = false
         DiagnosticLog.i("play", "switch quality $qualityKey")
         loadCurrentStream(pos)
     }
@@ -1023,6 +1059,22 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
             while (isActive) {
                 delay(10_000)
                 pushWatchHistory()
+                val curEngine = engine
+                if (!blackScreenHintShown &&
+                    curEngine is ExoEngine &&
+                    currentQualityKey == "original" &&
+                    (playInfo?.transcodes?.any { pickTranscodeUrl(it).isNotBlank() } == true)
+                ) {
+                    val info = curEngine.getMediaInfo()
+                    if (curEngine.getCurrentPositionMs() > 4000L && info.width <= 0 && info.height <= 0) {
+                        blackScreenHintShown = true
+                        Toast.makeText(
+                            this@MoonCastPlayerActivity,
+                            "当前设备可能不支持此原画规格，可按「清晰度」切换 1080P 转码",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }
         }
         if (launchArgs.mode == "preview") {

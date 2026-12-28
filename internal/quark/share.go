@@ -23,6 +23,9 @@ const (
 	pathShareDetail    = "/share/sharepage/detail"
 	pathShareSave      = "/share/sharepage/save"
 	saveShareBatchSize = 50
+
+	maxAutoExpandShareDepth = 10
+	maxAutoExpandShareDirs  = 200
 )
 
 var (
@@ -103,6 +106,14 @@ type ShareFileItem struct {
 	IsSubtitle    bool   `json:"is_subtitle"`
 }
 
+type ShareInspectResult struct {
+	Title     string
+	PwdID     string
+	Stoken    string
+	Items     []ShareFileItem
+	Truncated bool
+}
+
 func (c *Client) listShareDir(ctx context.Context, pwdID, stoken, pdirFID string) ([]ShareFileItem, error) {
 	if strings.TrimSpace(pdirFID) == "" {
 		pdirFID = "0"
@@ -169,11 +180,11 @@ func (c *Client) listShareDir(ctx context.Context, pwdID, stoken, pdirFID string
 	return all, nil
 }
 
-// InspectShareFiles 递归展开最多 2 层目录，便于前端展示清晰的视频选集树。
-func (c *Client) InspectShareFiles(ctx context.Context, shareURL, passcode string) (title string, pwdID string, stoken string, items []ShareFileItem, err error) {
+// InspectShareFilesDetailed 递归展开分享目录（深度与数量有上限），并返回是否因上限截断。
+func (c *Client) InspectShareFilesDetailed(ctx context.Context, shareURL, passcode string) (*ShareInspectResult, error) {
 	pwdID, urlPwd, pdirFID, err := ParseShareURL(shareURL)
 	if err != nil {
-		return "", "", "", nil, err
+		return nil, err
 	}
 	if strings.TrimSpace(passcode) == "" {
 		passcode = urlPwd
@@ -202,16 +213,21 @@ func (c *Client) InspectShareFiles(ctx context.Context, shareURL, passcode strin
 		}
 		cp := make([]ShareFileItem, len(ent.items))
 		copy(cp, ent.items)
-		return ent.title, ent.pwdID, ent.stoken, cp, nil
+		return &ShareInspectResult{
+			Title:     ent.title,
+			PwdID:     ent.pwdID,
+			Stoken:    ent.stoken,
+			Items:     cp,
+			Truncated: ent.truncated,
+		}, nil
 	}
 
-const maxAutoExpandShareDirs = 50
-
 	type inspectResult struct {
-		title  string
-		pwdID  string
-		stoken string
-		items  []ShareFileItem
+		title     string
+		pwdID     string
+		stoken    string
+		items     []ShareFileItem
+		truncated bool
 	}
 
 	sfVal, err, _ := c.shareSF.Do(cKey, func() (any, error) {
@@ -221,7 +237,13 @@ const maxAutoExpandShareDirs = 50
 		if ok2 && time.Now().Before(ent2.expiresAt) {
 			cp := make([]ShareFileItem, len(ent2.items))
 			copy(cp, ent2.items)
-			return inspectResult{title: ent2.title, pwdID: ent2.pwdID, stoken: ent2.stoken, items: cp}, nil
+			return inspectResult{
+				title:     ent2.title,
+				pwdID:     ent2.pwdID,
+				stoken:    ent2.stoken,
+				items:     cp,
+				truncated: ent2.truncated,
+			}, nil
 		}
 
 		tok, err := c.GetShareToken(ctx, pwdID, passcode)
@@ -235,7 +257,13 @@ const maxAutoExpandShareDirs = 50
 
 		dirIndex := make(map[string]ShareFileItem)
 		var result []ShareFileItem
+		truncated := false
 		expandedDirs := 0
+		visitedFID := map[string]bool{pdirFID: true}
+		if pdirFID == "" {
+			visitedFID["0"] = true
+		}
+
 		var walk func(list []ShareFileItem, prefix string, depth int) error
 		walk = func(list []ShareFileItem, prefix string, depth int) error {
 			for _, it := range list {
@@ -249,9 +277,16 @@ const maxAutoExpandShareDirs = 50
 					continue
 				}
 				dirIndex[rel] = it
-				if depth >= 2 || expandedDirs >= maxAutoExpandShareDirs {
+				if it.FID != "" && visitedFID[it.FID] {
+					continue
+				}
+				if depth >= maxAutoExpandShareDepth || expandedDirs >= maxAutoExpandShareDirs {
+					truncated = true
 					result = append(result, it)
 					continue
+				}
+				if it.FID != "" {
+					visitedFID[it.FID] = true
 				}
 				expandedDirs++
 				sub, serr := c.listShareDir(ctx, pwdID, tok.Stoken, it.FID)
@@ -259,6 +294,7 @@ const maxAutoExpandShareDirs = 50
 					if IsRateLimitOrBanError(serr) {
 						return serr
 					}
+					truncated = true
 					result = append(result, it)
 					continue
 				}
@@ -305,20 +341,42 @@ const maxAutoExpandShareDirs = 50
 			stoken:    tok.Stoken,
 			items:     cpStore,
 			dirs:      cpDirsCache,
+			truncated: truncated,
 			expiresAt: time.Now().Add(5 * time.Minute),
 		}
 		c.shareDirsByPwd[pwdID] = cpDirsPwd
 		c.shareCacheMu.Unlock()
 
-		return inspectResult{title: tok.Title, pwdID: pwdID, stoken: tok.Stoken, items: result}, nil
+		return inspectResult{
+			title:     tok.Title,
+			pwdID:     pwdID,
+			stoken:    tok.Stoken,
+			items:     result,
+			truncated: truncated,
+		}, nil
 	})
 	if err != nil {
-		return "", "", "", nil, err
+		return nil, err
 	}
 	res := sfVal.(inspectResult)
 	out := make([]ShareFileItem, len(res.items))
 	copy(out, res.items)
-	return res.title, res.pwdID, res.stoken, out, nil
+	return &ShareInspectResult{
+		Title:     res.title,
+		PwdID:     res.pwdID,
+		Stoken:    res.stoken,
+		Items:     out,
+		Truncated: res.truncated,
+	}, nil
+}
+
+// InspectShareFiles 递归展开最多 maxAutoExpandShareDepth 层目录，便于前端展示清晰的视频选集树。
+func (c *Client) InspectShareFiles(ctx context.Context, shareURL, passcode string) (title string, pwdID string, stoken string, items []ShareFileItem, err error) {
+	res, err := c.InspectShareFilesDetailed(ctx, shareURL, passcode)
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	return res.Title, res.PwdID, res.Stoken, res.Items, nil
 }
 
 func (c *Client) lookupShareDir(pwdID, fullRel string) (ShareFileItem, bool) {
@@ -477,7 +535,6 @@ func (c *Client) SaveShareFilesBySubDir(ctx context.Context, pwdID, stoken, root
 
 		wholeSaved = make(map[string]ShareFileItem)
 		for _, sd := range cands {
-			// 若更浅层祖先目录已确定整夹直存，跳过后代目录
 			coveredByAncestor := false
 			cur := ""
 			for _, seg := range strings.Split(sd, "/") {

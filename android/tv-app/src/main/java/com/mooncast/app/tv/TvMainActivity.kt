@@ -57,6 +57,7 @@ class TvMainActivity : AppCompatActivity(), TvHost {
     /** 本次启动自动订阅是否失败，用于配对页是否展开局域网推送。 */
     private var autoSubscribeFailed = false
     private var pairingInFlight = false
+    private var lastSessionKey: String = ""
     private var fallbackDialog: ServerFallbackDialog? = null
 
     private val updateManager by lazy {
@@ -173,7 +174,13 @@ class TvMainActivity : AppCompatActivity(), TvHost {
         super.onResume()
         if (!tabsReady) return
         highlightRail(activeTab)
-        if (activeTab == TvRail.TAB_HISTORY) {
+        val curSessionKey = "${services.prefs.authToken}|${services.prefs.cookieHeader}"
+        if (services.hasSession() && curSessionKey != lastSessionKey) {
+            lastSessionKey = curSessionKey
+            home.reload()
+            library.reload(force = true)
+            history.reload(force = true)
+        } else if (activeTab == TvRail.TAB_HISTORY) {
             history.reload(force = true)
         }
         if (!services.hasSession() && !pairingInFlight) {
@@ -244,6 +251,7 @@ class TvMainActivity : AppCompatActivity(), TvHost {
     private fun enterHome() {
         connecting.visibility = View.GONE
         content.visibility = View.VISIBLE
+        lastSessionKey = "${services.prefs.authToken}|${services.prefs.cookieHeader}"
         if (tabsReady) {
             home.reload()
             library.reload(force = true)

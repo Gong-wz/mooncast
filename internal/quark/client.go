@@ -87,6 +87,7 @@ type cachedShareInspect struct {
 	stoken    string
 	items     []ShareFileItem
 	dirs      map[string]ShareFileItem
+	truncated bool
 	expiresAt time.Time
 }
 

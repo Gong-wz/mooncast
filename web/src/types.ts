@@ -212,6 +212,7 @@ export interface InspectResult {
   title: string;
   pwd_id: string;
   files: ShareFileItem[];
+  truncated?: boolean;
 }
 
 export interface SavedPreviewFile {

@@ -64,6 +64,8 @@ data class PlayerConfig(
     val aspectMode: AspectMode = AspectMode.ORIGINAL,
     val speed: Float = 1.0f,
     val hdmiPassthrough: Boolean = false,
+    val audioPreferFfmpeg: Boolean = true,
+    val ignoreDecoderCapabilities: Boolean = false,
     val subtitleTextSizeSp: Float = 18f,
     val subtitleOffsetMs: Long = 0L,
     val minBufferMs: Int = MIN_BUFFER_MS,

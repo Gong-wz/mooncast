@@ -303,9 +303,12 @@ export const ShareFileBrowser = React.memo<ShareFileBrowserProps>(({
   };
 
   if (videoFiles.length === 0) {
+    const dirCount = files.filter((f) => f.is_dir).length;
     return (
       <div className="text-[12px] text-[var(--text-tertiary)] py-2">
-        未检测到可识别的视频文件（共 {files.length} 项）
+        {dirCount > 0
+          ? `目录层级超过自动展开上限或子目录过多，暂未发现可播放视频（共 ${dirCount} 个未展开子目录）`
+          : `未检测到可识别的视频文件（共 ${files.length} 项）`}
       </div>
     );
   }
@@ -321,7 +324,8 @@ export const ShareFileBrowser = React.memo<ShareFileBrowserProps>(({
     showDirSubtext: boolean,
     siblingVideos: ShareFileItem[],
     siblingSubtitles: ShareFileItem[],
-    folderName: string
+    folderName: string,
+    folderPath?: string
   ) => {
     const epKey = `${shareUrl}#ep:${f.fid}`;
     const epBusy = preparingKey === epKey;
@@ -339,6 +343,7 @@ export const ShareFileBrowser = React.memo<ShareFileBrowserProps>(({
             siblingVideos,
             siblingSubtitles,
             folderName,
+            folderPath,
           });
         }}
         className={`flex items-center justify-between gap-2.5 sm:gap-3 px-2.5 sm:px-3 py-2 rounded-xl transition-all duration-150 group ${
@@ -724,7 +729,7 @@ export const ShareFileBrowser = React.memo<ShareFileBrowserProps>(({
           <div className="space-y-1 pl-0.5 sm:pl-1">
             {node.children.map((child) => renderFolderNode(child, depth + 1))}
             {node.files.map((f) =>
-              renderVideoRow(f, depth + 1, false, node.files, dirSubs, node.name)
+              renderVideoRow(f, depth + 1, false, node.allVideos, node.allSubtitles, node.name, node.path)
             )}
             {node.subtitles.map((sub) =>
               renderSubtitleRow(
@@ -807,7 +812,7 @@ export const ShareFileBrowser = React.memo<ShareFileBrowserProps>(({
           <>
             {root.children.map((child) => renderFolderNode(child, 0))}
             {root.files.map((f) =>
-              renderVideoRow(f, 0, false, root.files, root.subtitles, shareTitle)
+              renderVideoRow(f, 0, false, root.allVideos, root.allSubtitles, shareTitle)
             )}
             {root.subtitles.map((sub) =>
               renderSubtitleRow(

@@ -146,7 +146,19 @@ class TvPairingActivity : AppCompatActivity() {
             setStatus(getString(R.string.tv_login_loading), isError = false)
             val result = runCatching { services.api.login(username, password) }
             setBusy(false)
-            result.onSuccess { finishOk() }
+            result.onSuccess { me ->
+                services.prefs.upsertSavedAccount(
+                    com.mooncast.app.data.SavedAccount(
+                        serverBaseUrl = probe.url,
+                        username = me.username.ifBlank { username },
+                        displayName = me.displayName.ifBlank { me.username.ifBlank { username } },
+                        authToken = services.prefs.authToken,
+                        cookieHeader = services.prefs.cookieHeader,
+                        lastUsedAt = System.currentTimeMillis()
+                    )
+                )
+                finishOk()
+            }
                 .onFailure { err ->
                     showError(getString(R.string.tv_login_err_login, err.message ?: "未知错误"))
                 }
@@ -236,7 +248,17 @@ class TvPairingActivity : AppCompatActivity() {
 
             postStatus("正在用手机提交的账号登录…", isError = false)
             runCatching { services.api.login(username, password) }.fold(
-                onSuccess = {
+                onSuccess = { me ->
+                    services.prefs.upsertSavedAccount(
+                        com.mooncast.app.data.SavedAccount(
+                            serverBaseUrl = base,
+                            username = me.username.ifBlank { username },
+                            displayName = me.displayName.ifBlank { me.username.ifBlank { username } },
+                            authToken = services.prefs.authToken,
+                            cookieHeader = services.prefs.cookieHeader,
+                            lastUsedAt = System.currentTimeMillis()
+                        )
+                    )
                     postStatus("手机扫码登录成功，正在进入首页", isError = false)
                     // 留一点时间把结果页回给手机，再关页面
                     mainHandler.postDelayed({ finishOk() }, 900)

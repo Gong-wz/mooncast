@@ -53,8 +53,10 @@ internal fun playLibraryItem(
 }
 
 /**
- * 分享里的视频整理成一套目录：只取当前文件所在目录，按文件名排序。
- * 同目录下允许重名条目（不同码率/版本的同名文件是不同资源），不去重，靠每项大小区分。
+ * 分享里的视频整理成一套目录：
+ * - 若同一分享下多目录属于分季/分卷拆分（各目录集数不重叠，如根目录放最新集、子目录放早期集，或第1季/第2季），
+ *   按相对路径自然排序保留完整剧集列表，避免搜索预览漏集；
+ * - 若多目录是不同画质/版本镜像（同一集在多个目录重复出现），仅保留当前命中目录。
  */
 internal fun pickShareVideos(
     all: List<ShareFileItem>,
@@ -63,13 +65,22 @@ internal fun pickShareVideos(
     val videos = all.filter { it.isVideo }
     if (videos.isEmpty()) return emptyList()
     val dirs = videos.groupBy { it.relPath.substringBeforeLast('/', "") }
+    if (dirs.size <= 1) {
+        return videos.sortedWith(compareBy({ it.relPath }, { it.fileName }, { it.size }))
+    }
     val curDir = dirs.entries
         .firstOrNull { (_, list) ->
             currentName.isNotBlank() && list.any { it.fileName.equals(currentName, ignoreCase = true) }
         }?.key
         ?: dirs.keys.minByOrNull { it.length }
-    val picked = dirs[curDir] ?: videos
-    return picked.sortedWith(compareBy({ it.fileName }, { it.size }))
+        ?: ""
+    val curList = dirs[curDir].orEmpty()
+    val curNames = curList.map { it.fileName.lowercase() }.toSet()
+    val otherDirsHaveOverlap = dirs.entries.any { (dir, list) ->
+        dir != curDir && list.any { it.fileName.lowercase() in curNames }
+    }
+    val picked = if (!otherDirsHaveOverlap) videos else curList
+    return picked.sortedWith(compareBy({ it.relPath }, { it.fileName }, { it.size }))
 }
 
 /**

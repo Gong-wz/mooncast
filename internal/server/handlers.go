@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -730,13 +731,17 @@ func (h *Handler) inspectShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hasVideo := false
+	hasUnexpandedDir := false
 	for _, f := range res.Files {
 		if f.IsVideo {
 			hasVideo = true
 			break
 		}
+		if f.IsDir {
+			hasUnexpandedDir = true
+		}
 	}
-	if !hasVideo {
+	if !hasVideo && !res.Truncated && !hasUnexpandedDir {
 		h.pansou.MarkLinkInvalid(body.ShareURL, body.SharePwd, "未检测到视频文件")
 	}
 	if h.logMgr != nil {
@@ -3530,6 +3535,75 @@ func (h *Handler) cleanupTmp(w http.ResponseWriter, r *http.Request) {
 
 // ---- Douban Discovery & Poster Proxy ----
 
+var (
+	reDoubanRatioSizeSeg  = regexp.MustCompile(`/photo/(?:s|m|xs|l|x)_ratio_poster/`)
+	reDoubanPublicSizeSeg = regexp.MustCompile(`/photo/(?:s|m|xs|l|x)/public/`)
+)
+
+const doubanPosterSigTTL = 24 * time.Hour
+
+// normalizeDoubanPosterSigKey 归一化豆瓣海报 URL 的清晰度尺寸段，确保客户端将 s 升级为 x/l/m 时验签依然通过。
+func normalizeDoubanPosterSigKey(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	p := u.EscapedPath()
+	p = reDoubanRatioSizeSeg.ReplaceAllString(p, "/photo/_ratio_poster/")
+	p = reDoubanPublicSizeSeg.ReplaceAllString(p, "/photo/_public/")
+	return strings.ToLower(strings.TrimSpace(u.Hostname())) + p
+}
+
+func (h *Handler) signDoubanPosterProxyURL(ctx context.Context, proxyURL string) string {
+	trimmed := strings.TrimSpace(proxyURL)
+	if trimmed == "" || h.auth == nil {
+		return proxyURL
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return proxyURL
+	}
+	rawDouban := parsed.Query().Get("u")
+	normKey := normalizeDoubanPosterSigKey(rawDouban)
+	if normKey == "" {
+		return proxyURL
+	}
+	exp := strconv.FormatInt(time.Now().Add(doubanPosterSigTTL).Unix(), 10)
+	sig := h.auth.SignHMAC(ctx, "douban_poster|"+normKey+"|"+exp)
+	q := parsed.Query()
+	q.Set("exp", exp)
+	q.Set("sig", sig)
+	parsed.RawQuery = q.Encode()
+	return parsed.String()
+}
+
+func (h *Handler) verifyDoubanPosterSig(ctx context.Context, rawDoubanURL, expStr, sig string) bool {
+	if h.auth == nil || strings.TrimSpace(expStr) == "" || strings.TrimSpace(sig) == "" {
+		return false
+	}
+	exp, err := strconv.ParseInt(strings.TrimSpace(expStr), 10, 64)
+	if err != nil || time.Now().Unix() > exp {
+		return false
+	}
+	normKey := normalizeDoubanPosterSigKey(rawDoubanURL)
+	if normKey == "" {
+		return false
+	}
+	return h.auth.VerifyHMAC(ctx, "douban_poster|"+normKey+"|"+strconv.FormatInt(exp, 10), sig)
+}
+
+func (h *Handler) signDoubanCategoryCopy(ctx context.Context, src douban.CategoryResult) douban.CategoryResult {
+	cp := src
+	if len(src.Items) > 0 {
+		cp.Items = make([]douban.Item, len(src.Items))
+		for i, it := range src.Items {
+			it.PosterURL = h.signDoubanPosterProxyURL(ctx, it.PosterURL)
+			cp.Items[i] = it
+		}
+	}
+	return cp
+}
+
 func (h *Handler) doubanHome(w http.ResponseWriter, r *http.Request) {
 	if h.douban == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "豆瓣发现服务未初始化")
@@ -3540,7 +3614,12 @@ func (h *Handler) doubanHome(w http.ResponseWriter, r *http.Request) {
 		writeAppErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	out := &douban.HomeResponse{
+		Tabs:      res.Tabs,
+		ActiveTab: res.ActiveTab,
+		Category:  h.signDoubanCategoryCopy(r.Context(), res.Category),
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (h *Handler) doubanCategory(w http.ResponseWriter, r *http.Request) {
@@ -3558,15 +3637,23 @@ func (h *Handler) doubanCategory(w http.ResponseWriter, r *http.Request) {
 		writeAppErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	out := h.signDoubanCategoryCopy(r.Context(), *res)
+	writeJSON(w, http.StatusOK, &out)
 }
 
 func (h *Handler) serveDoubanPoster(w http.ResponseWriter, r *http.Request) {
+	rawURL := r.URL.Query().Get("u")
+	if h.isRequireLogin(r.Context()) && GetClaims(r.Context()) == nil {
+		if !h.verifyDoubanPosterSig(r.Context(), rawURL, r.URL.Query().Get("exp"), r.URL.Query().Get("sig")) {
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "请先登录后再访问海报资源")
+			return
+		}
+	}
 	if h.douban == nil {
 		http.NotFound(w, r)
 		return
 	}
-	rawURL := r.URL.Query().Get("u")
 	h.douban.ServePoster(w, r, rawURL)
 }
 

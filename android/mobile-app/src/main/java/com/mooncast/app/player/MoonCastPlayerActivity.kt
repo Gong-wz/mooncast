@@ -235,6 +235,8 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
         aspectMode = prefs.aspectMode,
         speed = prefs.playbackSpeed,
         hdmiPassthrough = prefs.hdmiPassthrough,
+        audioPreferFfmpeg = prefs.audioPreferFfmpeg,
+        ignoreDecoderCapabilities = prefs.ignoreDecoderCapabilities,
         subtitleTextSizeSp = prefs.subtitleTextSizeSp,
         subtitleOffsetMs = prefs.subtitleOffsetMs,
         dolbyVisionPolicy = prefs.dolbyVisionPolicy,
@@ -766,15 +768,21 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
                 }
                 val fallbackTc = info.transcodes.firstOrNull()?.let { pickTranscodeUrl(it) }.orEmpty()
                 val prefQuality = prefs.defaultQuality
-                val preferredTc = if (prefQuality == "4k" || prefQuality == "1080p") {
-                    val needle = if (prefQuality == "4k") "4k" else "1080"
-                    info.transcodes.firstOrNull { tc ->
-                        pickTranscodeUrl(tc).isNotBlank() &&
-                            (tc.resolution.contains(needle, ignoreCase = true) ||
-                                tc.label.contains(needle, ignoreCase = true))
+                val preferredTc = when (prefQuality) {
+                    "4k", "1080p", "720p" -> {
+                        val needle = when (prefQuality) {
+                            "4k" -> "4k"
+                            "720p" -> "720"
+                            else -> "1080"
+                        }
+                        info.transcodes.firstOrNull { tc ->
+                            pickTranscodeUrl(tc).isNotBlank() &&
+                                (tc.resolution.contains(needle, ignoreCase = true) ||
+                                    tc.label.contains(needle, ignoreCase = true))
+                        }
                     }
-                } else {
-                    null
+                    "low" -> info.transcodes.lastOrNull { pickTranscodeUrl(it).isNotBlank() }
+                    else -> null
                 }
                 val (chosenUrl, chosenQualityKey) = if (preferredTc != null) {
                     pickTranscodeUrl(preferredTc) to preferredTc.resolution

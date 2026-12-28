@@ -1027,6 +1027,12 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
         const res = await api.inspectShare(item.url, item.password);
         const files = res.files || [];
         if (!files.some((f) => f.is_video)) {
+          const hasUnexpandedDir = Boolean(res.truncated) || files.some((f) => f.is_dir);
+          if (hasUnexpandedDir) {
+            setInspectedFiles((prev) => ({ ...prev, [item.url]: files }));
+            onNotify('目录层级过深或子目录过多，暂未完全展开，已保留该结果');
+            return;
+          }
           setItems((prev) => prev.filter((it) => it.url !== item.url));
           setExpandedURL((prev) => (prev === item.url ? null : prev));
           onNotify('该分享链接不含可播放视频文件，已自动移除');

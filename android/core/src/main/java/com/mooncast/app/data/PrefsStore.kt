@@ -9,6 +9,17 @@ import com.mooncast.player.ColorToneMode
 import com.mooncast.player.DecodeMode
 import com.mooncast.player.PlayerKernel
 import com.mooncast.player.engine.DolbyVisionPolicy
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class SavedAccount(
+    val serverBaseUrl: String,
+    val username: String,
+    val displayName: String,
+    val authToken: String,
+    val cookieHeader: String,
+    val lastUsedAt: Long
+)
 
 /**
  * 月映客户端本地偏好。
@@ -210,6 +221,14 @@ class PrefsStore(context: Context) {
             if (value <= 0) 0 else value.coerceIn(4, 16)
         ).apply()
 
+    var audioPreferFfmpeg: Boolean
+        get() = plainPrefs.getBoolean(KEY_AUDIO_PREFER_FFMPEG, true)
+        set(value) = plainPrefs.edit().putBoolean(KEY_AUDIO_PREFER_FFMPEG, value).apply()
+
+    var ignoreDecoderCapabilities: Boolean
+        get() = plainPrefs.getBoolean(KEY_IGNORE_DECODER_CAPS, false)
+        set(value) = plainPrefs.edit().putBoolean(KEY_IGNORE_DECODER_CAPS, value).apply()
+
     fun effectiveProxyThreads(context: Context): Int {
         val manual = proxyThreads
         if (manual > 0) return manual
@@ -252,6 +271,57 @@ class PrefsStore(context: Context) {
         plainPrefs.edit().remove(KEY_SEARCH_HISTORY).apply()
     }
 
+    fun getSavedAccounts(serverBaseUrl: String = resolveEffectiveBaseUrl()): List<SavedAccount> {
+        val filterKey = normalizeServerKey(serverBaseUrl)
+        val all = readSavedAccountsJson()
+        val filtered = if (filterKey.isBlank()) {
+            all
+        } else {
+            all.filter { normalizeServerKey(it.serverBaseUrl) == filterKey }
+        }
+        return filtered.sortedByDescending { it.lastUsedAt }
+    }
+
+    fun upsertSavedAccount(account: SavedAccount) {
+        if (account.username.isBlank()) return
+        if (account.authToken.isBlank() && account.cookieHeader.isBlank()) return
+        val serverNorm = normalizeBaseUrl(account.serverBaseUrl)
+        val userKey = account.username.lowercase()
+        val dedupeKey = normalizeServerKey(serverNorm) to userKey
+        val updated = SavedAccount(
+            serverBaseUrl = serverNorm,
+            username = account.username,
+            displayName = account.displayName,
+            authToken = account.authToken.trim(),
+            cookieHeader = account.cookieHeader.trim(),
+            lastUsedAt = account.lastUsedAt
+        )
+        val list = readSavedAccountsJson()
+            .filterNot { normalizeServerKey(it.serverBaseUrl) to it.username.lowercase() == dedupeKey }
+            .plus(updated)
+            .sortedByDescending { it.lastUsedAt }
+            .take(12)
+        writeSavedAccountsJson(list)
+    }
+
+    fun removeSavedAccount(serverBaseUrl: String, username: String) {
+        val serverKey = normalizeServerKey(normalizeBaseUrl(serverBaseUrl))
+        val userKey = username.lowercase()
+        if (userKey.isBlank()) return
+        val list = readSavedAccountsJson()
+            .filterNot { normalizeServerKey(it.serverBaseUrl) == serverKey && it.username.lowercase() == userKey }
+        writeSavedAccountsJson(list)
+    }
+
+    fun switchToAccount(account: SavedAccount) {
+        authToken = account.authToken
+        cookieHeader = account.cookieHeader
+        if (account.serverBaseUrl.isNotBlank()) {
+            lastActiveServerUrl = account.serverBaseUrl
+        }
+        upsertSavedAccount(account.copy(lastUsedAt = System.currentTimeMillis()))
+    }
+
     fun clearSession() {
         authToken = ""
         cookieHeader = ""
@@ -263,6 +333,54 @@ class PrefsStore(context: Context) {
 
     /** 由独立应用包名（com.mooncast.android.tv）决定，不再提供运行时切换。 */
     fun isTvMode(): Boolean = appContext.packageName.contains(".tv")
+
+    private fun normalizeServerKey(url: String): String {
+        return url.trim().trimEnd('/').lowercase()
+    }
+
+    private fun readSavedAccountsJson(): List<SavedAccount> {
+        val raw = securePrefs.getString(KEY_SAVED_ACCOUNTS, "") ?: ""
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val server = o.optString("serverBaseUrl", "")
+                    val user = o.optString("username", "")
+                    if (user.isBlank()) continue
+                    add(
+                        SavedAccount(
+                            serverBaseUrl = normalizeBaseUrl(server),
+                            username = user,
+                            displayName = o.optString("displayName", ""),
+                            authToken = o.optString("authToken", ""),
+                            cookieHeader = o.optString("cookieHeader", ""),
+                            lastUsedAt = o.optLong("lastUsedAt", 0L)
+                        )
+                    )
+                }
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun writeSavedAccountsJson(accounts: List<SavedAccount>) {
+        val arr = JSONArray()
+        for (a in accounts) {
+            arr.put(
+                JSONObject()
+                    .put("serverBaseUrl", a.serverBaseUrl)
+                    .put("username", a.username)
+                    .put("displayName", a.displayName)
+                    .put("authToken", a.authToken)
+                    .put("cookieHeader", a.cookieHeader)
+                    .put("lastUsedAt", a.lastUsedAt)
+            )
+        }
+        securePrefs.edit().putString(KEY_SAVED_ACCOUNTS, arr.toString()).apply()
+    }
 
     companion object {
         private const val KEY_SUBSCRIPTION_URL = "subscription_url"
@@ -297,11 +415,16 @@ class PrefsStore(context: Context) {
         private const val KEY_DANMAKU_SPEED = "danmaku_speed"
         private const val KEY_DANMAKU_OPACITY = "danmaku_opacity"
         private const val KEY_DANMAKU_AREA = "danmaku_area"
+        private const val KEY_AUDIO_PREFER_FFMPEG = "audio_prefer_ffmpeg"
+        private const val KEY_IGNORE_DECODER_CAPS = "ignore_decoder_capabilities"
+        private const val KEY_SAVED_ACCOUNTS = "saved_tv_accounts_json"
 
         fun normalizeDefaultQuality(raw: String?): String {
             return when (raw?.trim()?.lowercase()) {
                 "4k" -> "4k"
                 "1080p", "1080" -> "1080p"
+                "720p", "720" -> "720p"
+                "low", "480p", "480", "360p", "360", "smooth" -> "low"
                 else -> "original"
             }
         }

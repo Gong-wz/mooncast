@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"testing"
 	"time"
@@ -142,5 +143,48 @@ func TestV170_TVQRStoreCapAndMaxBytesMiddleware(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if readErr == nil || rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for oversized body, code=%d err=%v", rec.Code, readErr)
+	}
+}
+
+func TestV171_DoubanPosterHMACSignature_RequireLogin(t *testing.T) {
+	kSmall := normalizeDoubanPosterSigKey("https://img9.doubanio.com/view/photo/s_ratio_poster/public/p123456.jpg")
+	kLarge := normalizeDoubanPosterSigKey("https://img9.doubanio.com/view/photo/x_ratio_poster/public/p123456.jpg")
+	if kSmall == "" || kSmall != kLarge {
+		t.Fatalf("size variants must normalize identically: %q vs %q", kSmall, kLarge)
+	}
+
+	db := openACTestDB(t)
+	if err := db.SetSetting(context.Background(), "require_login", "true"); err != nil {
+		t.Fatalf("set require_login: %v", err)
+	}
+	h := newACTestHandler(db)
+	router := NewRouter(h)
+
+	rawPoster := "https://img9.doubanio.com/view/photo/s_ratio_poster/public/p123456.jpg"
+	unsignedProxy := "/api/v1/douban/poster?u=" + url.QueryEscape(rawPoster)
+
+	// 1. 开启强制登录时，匿名无签名请求必须返回 401
+	recAnon := doACRequest(router, http.MethodGet, unsignedProxy, "", "", "")
+	if recAnon.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unsigned anonymous poster request, got %d", recAnon.Code)
+	}
+
+	// 2. 服务端签名 URL 后，验证逻辑放行（含 TV 端把 s_ratio_poster 升级为 x_ratio_poster）
+	signedProxy := h.signDoubanPosterProxyURL(context.Background(), unsignedProxy)
+	parsed, err := url.Parse(signedProxy)
+	if err != nil {
+		t.Fatalf("parse signedProxy: %v", err)
+	}
+	exp := parsed.Query().Get("exp")
+	sig := parsed.Query().Get("sig")
+	if !h.verifyDoubanPosterSig(context.Background(), rawPoster, exp, sig) {
+		t.Fatal("expected original s_ratio_poster signature to verify")
+	}
+	upgradedPoster := "https://img9.doubanio.com/view/photo/x_ratio_poster/public/p123456.jpg"
+	if !h.verifyDoubanPosterSig(context.Background(), upgradedPoster, exp, sig) {
+		t.Fatal("expected TV-upgraded x_ratio_poster signature to verify")
+	}
+	if h.verifyDoubanPosterSig(context.Background(), "https://evil.example.com/p.jpg", exp, sig) {
+		t.Fatal("tampered host must fail signature verification")
 	}
 }

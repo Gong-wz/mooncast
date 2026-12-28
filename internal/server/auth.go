@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
 	"regexp"
@@ -53,6 +55,22 @@ func (a *Auth) jwtSecret(ctx context.Context) []byte {
 		s = "mooncast-jwt-fallback-secret"
 	}
 	return []byte(s)
+}
+
+// SignHMAC 使用当前服务端签名密钥生成 URL-safe 十六进制摘要（用于豆瓣海报等短期资源签名）。
+func (a *Auth) SignHMAC(ctx context.Context, msg string) string {
+	mac := hmac.New(sha256.New, a.jwtSecret(ctx))
+	mac.Write([]byte(msg))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyHMAC 使用常量时间比对校验短期资源签名。
+func (a *Auth) VerifyHMAC(ctx context.Context, msg, sig string) bool {
+	if strings.TrimSpace(sig) == "" {
+		return false
+	}
+	expected := a.SignHMAC(ctx, msg)
+	return hmac.Equal([]byte(expected), []byte(strings.TrimSpace(sig)))
 }
 
 func (a *Auth) VerifyCredentials(ctx context.Context, username, password string) (*database.User, error) {

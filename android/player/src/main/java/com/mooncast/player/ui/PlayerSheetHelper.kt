@@ -20,7 +20,11 @@ import kotlin.math.min
 /**
  * 播放器内向内收的白底圆角悬浮卡片：居中显示、自带右上角关闭按钮、点击卡片外空白区域可关闭。
  */
-fun Activity.showPlayerCard(content: View): Dialog {
+fun Activity.showPlayerCard(
+    content: View,
+    autoFocusFirst: Boolean = true,
+    wrapInScroll: Boolean = true
+): Dialog {
     val dialog = Dialog(this)
     dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
     dialog.setCanceledOnTouchOutside(true)
@@ -33,14 +37,24 @@ fun Activity.showPlayerCard(content: View): Dialog {
     )
     val maxH = (resources.displayMetrics.heightPixels - pad * 2 - safeBottomExtra)
         .coerceAtLeast((220 * density).toInt())
-    val scroll = MaxHeightNestedScrollView(this).apply {
-        maxHeightPx = maxH
-        isFillViewport = false
-        overScrollMode = View.OVER_SCROLL_NEVER
-        addView(
-            content,
-            ViewGroup.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
-        )
+    val bodyView: View = if (wrapInScroll) {
+        MaxHeightNestedScrollView(this).apply {
+            maxHeightPx = maxH
+            isFillViewport = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(
+                content,
+                ViewGroup.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+        }
+    } else {
+        MaxHeightFrameLayout(this).apply {
+            maxHeightPx = maxH
+            addView(
+                content,
+                FrameLayout.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+        }
     }
     val closeSize = (32 * density).toInt()
     val closeMargin = (12 * density).toInt()
@@ -60,7 +74,7 @@ fun Activity.showPlayerCard(content: View): Dialog {
         isClickable = true
         isFocusable = false
         addView(
-            scroll,
+            bodyView,
             FrameLayout.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         addView(
@@ -89,10 +103,10 @@ fun Activity.showPlayerCard(content: View): Dialog {
     if (!isFinishing && !isDestroyed) {
         dialog.show()
     }
-    // 仅电视端自动将焦点给第一个可聚焦条目（手机端完全不执行，零影响）
+    // 仅电视端自动将焦点给第一个可聚焦条目（当调用方自行聚焦当前集时跳过，手机端零影响）
     val isTv = (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) ==
         Configuration.UI_MODE_TYPE_TELEVISION
-    if (isTv) {
+    if (isTv && autoFocusFirst) {
         wrap.post { findFirstFocusable(wrap)?.requestFocus() }
         // 列表是异步布局的，第一帧里可能还没子项，稍后再补一次
         wrap.postDelayed({ findFirstFocusable(wrap)?.requestFocus() }, 150)
@@ -113,6 +127,15 @@ private fun findFirstFocusable(view: View): View? {
 }
 
 private class MaxHeightNestedScrollView(context: android.content.Context) : NestedScrollView(context) {
+    var maxHeightPx: Int = Int.MAX_VALUE
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val capped = View.MeasureSpec.makeMeasureSpec(maxHeightPx, View.MeasureSpec.AT_MOST)
+        super.onMeasure(widthMeasureSpec, capped)
+    }
+}
+
+private class MaxHeightFrameLayout(context: android.content.Context) : FrameLayout(context) {
     var maxHeightPx: Int = Int.MAX_VALUE
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {

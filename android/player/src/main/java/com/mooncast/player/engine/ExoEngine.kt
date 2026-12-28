@@ -101,6 +101,8 @@ class ExoEngine(
     private var aspectMode: AspectMode = config.aspectMode
     private var playbackSpeed: Float = config.speed
     private var hdmiPassthrough: Boolean = config.hdmiPassthrough
+    private var audioPreferFfmpeg: Boolean = config.audioPreferFfmpeg
+    private var ignoreDecoderCapabilities: Boolean = config.ignoreDecoderCapabilities
     private var subtitleOffsetMs: Long = config.subtitleOffsetMs
     private var subtitleTextSizeSp: Float = config.subtitleTextSizeSp
     private var looping: Boolean = false
@@ -229,6 +231,12 @@ class ExoEngine(
         activeBufferTier = tier
         val bufferParams = computeBufferParams(tier)
         val selector = DefaultTrackSelector(appContext)
+        if (ignoreDecoderCapabilities) {
+            selector.parameters = selector.buildUponParameters()
+                .setExceedVideoConstraintsIfNecessary(true)
+                .setExceedRendererCapabilitiesIfNecessary(true)
+                .build()
+        }
         trackSelector = selector
         val renderersFactory = createRenderersFactory(decodeMode, hdmiPassthrough)
         val loadControl = DefaultLoadControl.Builder()
@@ -275,8 +283,12 @@ class ExoEngine(
      * 软解：只留 softwareOnly / 非 hardwareAccelerated，扩展渲染器 PREFER 走 FFmpeg。
      */
     private fun createRenderersFactory(mode: DecodeMode, passthrough: Boolean): DefaultRenderersFactory {
+        val preferFfmpegAudio = !passthrough && audioPreferFfmpeg
         val codecSelector = if (mode == DecodeMode.SOFTWARE) {
             MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+                if (preferFfmpegAudio && shouldPreferFfmpegForAudioMime(mimeType)) {
+                    return@MediaCodecSelector emptyList()
+                }
                 val all = MediaCodecSelector.DEFAULT.getDecoderInfos(
                     mimeType,
                     requiresSecureDecoder,
@@ -287,6 +299,9 @@ class ExoEngine(
             }
         } else {
             MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+                if (preferFfmpegAudio && shouldPreferFfmpegForAudioMime(mimeType)) {
+                    return@MediaCodecSelector emptyList()
+                }
                 val all = MediaCodecSelector.DEFAULT.getDecoderInfos(
                     mimeType,
                     requiresSecureDecoder,
@@ -845,5 +860,20 @@ class ExoEngine(
 
     companion object {
         private const val TAG = "MoonCastExo"
+
+        private val FFMPEG_PREFERRED_AUDIO_MIMES = setOf(
+            "audio/ac3",
+            "audio/eac3",
+            "audio/eac3-joc",
+            "audio/vnd.dts",
+            "audio/vnd.dts.hd",
+            "audio/vnd.dts.uhd",
+            "audio/true-hd"
+        )
+
+        internal fun shouldPreferFfmpegForAudioMime(mimeType: String?): Boolean {
+            val norm = mimeType?.trim()?.lowercase().orEmpty()
+            return norm in FFMPEG_PREFERRED_AUDIO_MIMES
+        }
     }
 }

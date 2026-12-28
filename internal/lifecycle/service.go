@@ -163,16 +163,18 @@ func parseSeasonAndEpisode(relPath, fileName string) (season int, epNum int, isS
 }
 
 type InspectResult struct {
-	Title string                `json:"title"`
-	PwdID string                `json:"pwd_id"`
-	Files []quark.ShareFileItem `json:"files"`
+	Title     string                `json:"title"`
+	PwdID     string                `json:"pwd_id"`
+	Files     []quark.ShareFileItem `json:"files"`
+	Truncated bool                  `json:"truncated,omitempty"`
 }
 
 func (s *Service) InspectShare(ctx context.Context, shareURL, passcode string) (*InspectResult, error) {
-	title, pwdID, _, items, err := s.quark.InspectShareFiles(ctx, shareURL, passcode)
+	detailed, err := s.quark.InspectShareFilesDetailed(ctx, shareURL, passcode)
 	if err != nil {
 		return nil, err
 	}
+	items := detailed.Items
 	sort.SliceStable(items, func(i, j int) bool {
 		if items[i].IsVideo != items[j].IsVideo {
 			return items[i].IsVideo
@@ -180,9 +182,10 @@ func (s *Service) InspectShare(ctx context.Context, shareURL, passcode string) (
 		return items[i].RelPath < items[j].RelPath
 	})
 	return &InspectResult{
-		Title: title,
-		PwdID: pwdID,
-		Files: items,
+		Title:     detailed.Title,
+		PwdID:     detailed.PwdID,
+		Files:     items,
+		Truncated: detailed.Truncated,
 	}, nil
 }
 
@@ -531,6 +534,15 @@ func (s *Service) PreparePreview(ctx context.Context, req PrepareRequest) (*Prep
 }
 
 func (s *Service) collectSavedFiles(ctx context.Context, dirFID, prefix string, depth int) ([]database.SavedPreviewFile, error) {
+	var mu sync.Mutex
+	visited := map[string]bool{}
+	if strings.TrimSpace(dirFID) != "" {
+		visited[strings.TrimSpace(dirFID)] = true
+	}
+	return s.collectSavedFilesWalk(ctx, dirFID, prefix, depth, visited, &mu)
+}
+
+func (s *Service) collectSavedFilesWalk(ctx context.Context, dirFID, prefix string, depth int, visited map[string]bool, mu *sync.Mutex) ([]database.SavedPreviewFile, error) {
 	items, err := s.quark.ListFiles(ctx, dirFID)
 	if err != nil {
 		return nil, err
@@ -545,9 +557,21 @@ func (s *Service) collectSavedFiles(ctx context.Context, dirFID, prefix string, 
 	for i := range slotJobIdx {
 		slotJobIdx[i] = -1
 	}
-	if depth < 4 {
+	if depth < 10 {
 		for i, it := range items {
 			if it.IsDir {
+				id := strings.TrimSpace(it.ID)
+				if id != "" {
+					mu.Lock()
+					seen := visited[id]
+					if !seen {
+						visited[id] = true
+					}
+					mu.Unlock()
+					if seen {
+						continue
+					}
+				}
 				slotJobIdx[i] = len(subJobs)
 				subJobs = append(subJobs, subJob{
 					idx:     len(subJobs),
@@ -560,7 +584,7 @@ func (s *Service) collectSavedFiles(ctx context.Context, dirFID, prefix string, 
 
 	subResults := make([][]database.SavedPreviewFile, len(subJobs))
 	if len(subJobs) == 1 {
-		if sub, serr := s.collectSavedFiles(ctx, subJobs[0].dirID, subJobs[0].relPath, depth+1); serr == nil {
+		if sub, serr := s.collectSavedFilesWalk(ctx, subJobs[0].dirID, subJobs[0].relPath, depth+1, visited, mu); serr == nil {
 			subResults[0] = sub
 		}
 	} else if len(subJobs) > 1 {
@@ -583,7 +607,7 @@ func (s *Service) collectSavedFiles(ctx context.Context, dirFID, prefix string, 
 					if ctx.Err() != nil {
 						return
 					}
-					if sub, serr := s.collectSavedFiles(ctx, job.dirID, job.relPath, depth+1); serr == nil {
+					if sub, serr := s.collectSavedFilesWalk(ctx, job.dirID, job.relPath, depth+1, visited, mu); serr == nil {
 						subResults[job.idx] = sub
 					}
 				}
