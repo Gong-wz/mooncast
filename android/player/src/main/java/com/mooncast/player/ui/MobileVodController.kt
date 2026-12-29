@@ -227,6 +227,9 @@ class MobileVodController(
                 override fun onDoubleTapPlayPause() = onPlayPause()
                 override fun onSingleTapToggleHud() = toggleHud()
                 override fun isLocked(): Boolean = locked
+                override fun onGestureCancel() {
+                    gestureCapsule.isVisible = false
+                }
             }
         )
         overlay.setOnTouchListener(gestureController)
