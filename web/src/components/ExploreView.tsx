@@ -65,24 +65,28 @@ const MAX_HISTORY_ITEMS = 20;
 const EMPTY_FILES: ShareFileItem[] = [];
 const MANUAL_SOURCE = '手动添加';
 
-function parseManualShareInput(raw: string, pwdInput: string): { url: string; pwd: string } {
+function parseManualShareInput(
+  raw: string,
+  pwdInput: string
+): { url: string; pwd: string; unsupportedUrl: boolean } {
   const text = raw.trim();
   let url = '';
-  const urlMatch = text.match(/https?:\/\/[^\s，,。；;）)]+/i);
-  if (urlMatch) {
-    url = urlMatch[0];
-  } else {
-    const token = text.split(/\s+/)[0] || '';
-    if (/pan\.quark\.cn\//i.test(token)) url = `https://${token.replace(/^\/+/, '')}`;
+  const quarkMatch = text.match(
+    /(?:https?:\/\/)?pan\.quark\.cn\/s\/[^\s，,。；;）)「」【】》>'"`]+/i
+  );
+  if (quarkMatch) {
+    const matched = quarkMatch[0];
+    url = /^https?:\/\//i.test(matched) ? matched : `https://${matched.replace(/^\/+/, '')}`;
   }
-  url = url.replace(/[.,，。；;）)]+$/, '');
+  url = url.replace(/[.,，。；;）)「」【】》>'"`]+$/, '');
+  const unsupportedUrl = !url && /https?:\/\//i.test(text);
   let pwd = pwdInput.trim();
   if (!pwd) {
     const fromText = text.match(/(?:提取码|密码|访问码|pwd)\s*[:：=]?\s*([A-Za-z0-9]{4})/i);
     const fromQuery = url.match(/[?&]pwd=([A-Za-z0-9]{4})/i);
     pwd = fromText?.[1] || fromQuery?.[1] || '';
   }
-  return { url, pwd };
+  return { url, pwd, unsupportedUrl };
 }
 
 function deriveManualTitle(rawTitle: string, files: ShareFileItem[]): string {
@@ -1125,9 +1129,14 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
       onOpenAuth();
       return;
     }
-    const { url, pwd } = parseManualShareInput(manualUrl, manualPwd);
+    const { url, pwd, unsupportedUrl } = parseManualShareInput(manualUrl, manualPwd);
     if (!url) {
-      onNotify('请粘贴有效的夸克分享链接', 'error');
+      onNotify(
+        unsupportedUrl
+          ? '目前仅支持夸克网盘分享链接（pan.quark.cn/s/...）'
+          : '请粘贴有效的夸克分享链接',
+        'error'
+      );
       return;
     }
     setManualParsing(true);
@@ -1163,7 +1172,9 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
       };
       setInspectedFiles((prev) => ({ ...prev, [url]: files }));
       setExpandedURL(url);
-      setItems((prev) => [manualItem, ...prev.filter((it) => it.url !== url)]);
+      const nextItems = [manualItem, ...itemsRef.current.filter((it) => it.url !== url)];
+      itemsRef.current = nextItems;
+      setItems(nextItems);
       setHasSearched(true);
       setResultFilter('all');
       setManualOpen(false);
@@ -1597,10 +1608,12 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                     <Link2 className="w-3.5 h-3.5" />
                     手动解析
                   </MacButton>
-                  <MacButton size="sm" onClick={() => runSearch(query, true)} disabled={searching}>
-                    <RefreshCw className={`w-3.5 h-3.5 ${searching ? 'animate-spin' : ''}`} />
-                    刷新
-                  </MacButton>
+                  {query.trim() && (
+                    <MacButton size="sm" onClick={() => runSearch(query, true)} disabled={searching}>
+                      <RefreshCw className={`w-3.5 h-3.5 ${searching ? 'animate-spin' : ''}`} />
+                      刷新
+                    </MacButton>
+                  )}
                   <MacButton size="sm" onClick={clearSearchResults}>
                     返回
                   </MacButton>
