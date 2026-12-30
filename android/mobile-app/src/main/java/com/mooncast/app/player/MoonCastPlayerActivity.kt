@@ -20,6 +20,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.mooncast.app.api.CloudSubtitle
 import com.mooncast.app.api.MoonCastApiClient
@@ -108,6 +109,9 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
     private var decoderFallbackToMpvTried = false
     private var decoderFallbackToSoftTried = false
     private var pendingSeekMs: Long = 0L
+    private var lastKnownPositionMs: Long = 0L
+    private var pausedByLifecycleStop: Boolean = false
+    private var restoredQualityKey: String = ""
     private var appliedAutoAudioPref = false
     private var pendingSelectTrack: TrackItem? = null
 
@@ -159,15 +163,29 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
                 title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "月映播放" }
             )
 
-        currentFid = launchArgs.fid
+        val initialState = resolveInitialPlaybackState(
+            launchArgs = launchArgs,
+            hasSavedState = savedInstanceState != null,
+            savedFid = savedInstanceState?.getString(STATE_CURRENT_FID),
+            savedIndex = savedInstanceState?.getInt(STATE_CURRENT_INDEX, launchArgs.currentIndex)
+                ?: launchArgs.currentIndex,
+            savedEpisodeName = savedInstanceState?.getString(STATE_CURRENT_EPISODE_NAME),
+            savedPositionMs = savedInstanceState?.getLong(STATE_RESUME_POSITION_MS, -1L) ?: -1L,
+            savedSessionId = savedInstanceState?.getString(STATE_ACTIVE_SESSION_ID),
+            savedQualityKey = savedInstanceState?.getString(STATE_QUALITY_KEY),
+            savedEpisodes = readSavedEpisodes(savedInstanceState)
+        )
+
+        currentFid = initialState.fid
         currentTitle = launchArgs.title
         episodeList.clear()
-        episodeList.addAll(launchArgs.episodes)
-        activeSessionId = launchArgs.sessionId
-        currentIndex = launchArgs.currentIndex
-        currentEpisodeName = episodeList.getOrNull(currentIndex)?.episodeName
-            ?: episodeList.getOrNull(currentIndex)?.title.orEmpty()
-        pendingSeekMs = (launchArgs.resumeSec * 1000.0).toLong().coerceAtLeast(0L)
+        episodeList.addAll(initialState.episodes)
+        activeSessionId = initialState.activeSessionId
+        currentIndex = initialState.currentIndex
+        currentEpisodeName = initialState.episodeName
+        pendingSeekMs = initialState.resumePositionMs
+        lastKnownPositionMs = pendingSeekMs
+        restoredQualityKey = initialState.qualityKey
         externalSubs += launchArgs.subtitles.map { subToExternal(it) }
 
         setContentView(CoreR.layout.activity_mooncast_player)
@@ -406,8 +424,14 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
                 }
                 if (!decoderFailure && !retriedCurrentStream && currentStreamUrl.isNotBlank()) {
                     retriedCurrentStream = true
-                    DiagnosticLog.i("play", "retry resolve+reload after source error")
-                    loadCurrentStream(engine?.getCurrentPositionMs() ?: pendingSeekMs)
+                    val retryPosMs = captureCurrentPositionMs()
+                    if (isMoonCastUrl(currentStreamUrl)) {
+                        DiagnosticLog.i("play", "retry resolve+reload after source error pos=$retryPosMs")
+                        loadCurrentStream(retryPosMs)
+                    } else {
+                        DiagnosticLog.i("play", "retry re-resolve episode after direct stream error pos=$retryPosMs")
+                        loadEpisodeAt(currentIndex, retryPosMs, isExplicitSwitch = false)
+                    }
                     return
                 }
                 Toast.makeText(this@MoonCastPlayerActivity, message, Toast.LENGTH_LONG).show()
@@ -650,6 +674,7 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
         decoderFallbackToMpvTried = false
         decoderFallbackToSoftTried = false
         pendingSeekMs = startPositionMs
+        lastKnownPositionMs = startPositionMs.coerceAtLeast(0L)
         hud?.setTitle(displayTitle())
         hud?.setHasPrevNext(hasPrev(), hasNext())
         if (isExplicitSwitch && targetEpName.isNotBlank()) {
@@ -783,8 +808,11 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
                         ?: info.original?.url.orEmpty()
                 }
                 val fallbackTc = info.transcodes.firstOrNull()?.let { pickTranscodeUrl(it) }.orEmpty()
-                val prefQuality = prefs.defaultQuality
+                val prefQuality = restoredQualityKey.takeIf { it.isNotBlank() }
+                    ?.also { restoredQualityKey = "" }
+                    ?: prefs.defaultQuality
                 val preferredTc = when (prefQuality) {
+                    "original" -> null
                     "4k", "1080p", "720p" -> {
                         val needle = when (prefQuality) {
                             "4k" -> "4k"
@@ -798,7 +826,10 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
                         }
                     }
                     "low" -> info.transcodes.lastOrNull { pickTranscodeUrl(it).isNotBlank() }
-                    else -> null
+                    else -> info.transcodes.firstOrNull { tc ->
+                        pickTranscodeUrl(tc).isNotBlank() &&
+                            tc.resolution.equals(prefQuality, ignoreCase = true)
+                    }
                 }
                 val (chosenUrl, chosenQualityKey) = if (preferredTc != null) {
                     pickTranscodeUrl(preferredTc) to preferredTc.resolution
@@ -1049,10 +1080,20 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
         }
     }
 
+    private fun captureCurrentPositionMs(): Long {
+        val livePos = engine?.getCurrentPositionMs() ?: 0L
+        if (livePos > 0L) {
+            lastKnownPositionMs = livePos
+            return livePos
+        }
+        return lastKnownPositionMs.coerceAtLeast(pendingSeekMs).coerceAtLeast(0L)
+    }
+
     private suspend fun pushWatchHistory() {
         val key = launchArgs.mediaKey
         if (key.isBlank()) return
-        val posSec = (engine?.getCurrentPositionMs() ?: 0L) / 1000.0
+        val posMs = captureCurrentPositionMs()
+        val posSec = posMs / 1000.0
         val durSec = (engine?.getDurationMs() ?: 0L) / 1000.0
         if (posSec <= 0.0) return
         api.upsertHistory(
@@ -1069,9 +1110,9 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
         )
     }
 
-    private fun snapshotHistoryIndependent() {
+    private fun snapshotHistoryIndependent(overridePosSec: Double? = null) {
         val key = launchArgs.mediaKey
-        val posSec = (engine?.getCurrentPositionMs() ?: 0L) / 1000.0
+        val posSec = overridePosSec ?: (captureCurrentPositionMs() / 1000.0)
         val durSec = (engine?.getDurationMs() ?: 0L) / 1000.0
         if (key.isBlank() || posSec <= 0.0) return
         val title = launchArgs.title
@@ -1551,22 +1592,84 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (!isInPictureInPictureMode) {
+            enterImmersiveMode()
+            if (pausedByLifecycleStop) {
+                pausedByLifecycleStop = false
+                hud?.setHudVisible(true)
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val posMs = captureCurrentPositionMs()
+        if (posMs > 0L) {
+            pendingSeekMs = posMs
+        }
+        persistPlayerPrefs()
+        // 无论当前处于播放中还是缓冲待起播状态，退入不可见（关闭小窗/锁屏/切后台）一律立即暂停，
+        // 杜绝关闭 PiP 小窗后后台继续出声或进度偷跑。
+        pausedByLifecycleStop = true
+        engine?.pause()
+        if (!historySavedOnExit && !isChangingConfigurations) {
+            snapshotHistoryIndependent(overridePosSec = posMs / 1000.0)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val posMs = captureCurrentPositionMs()
+        outState.putString(STATE_CURRENT_FID, currentFid)
+        outState.putInt(STATE_CURRENT_INDEX, currentIndex)
+        outState.putString(STATE_CURRENT_EPISODE_NAME, currentEpisodeName)
+        outState.putLong(STATE_RESUME_POSITION_MS, posMs)
+        outState.putString(STATE_ACTIVE_SESSION_ID, activeSessionId)
+        outState.putString(STATE_QUALITY_KEY, currentQualityKey)
+        if (episodeList.isNotEmpty() && episodeList.size <= MAX_SAVED_STATE_EPISODES) {
+            outState.putSerializable(STATE_EPISODES, ArrayList(episodeList))
+        }
+    }
+
+    @Suppress("DEPRECATION", "UNCHECKED_CAST")
+    private fun readSavedEpisodes(savedInstanceState: Bundle?): List<PlayerEpisodeArg>? {
+        val raw = savedInstanceState?.getSerializable(STATE_EPISODES) as? List<*> ?: return null
+        return raw.filterIsInstance<PlayerEpisodeArg>().takeIf { it.isNotEmpty() }
+    }
+
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
         newConfig: Configuration
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         hudContainer.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+        if (!isInPictureInPictureMode) {
+            if (isPipDismissed(lifecycle.currentState)) {
+                // 用户点击小窗关闭按钮或拖走小窗：立刻静音暂停并保留当前页与进度，
+                // 下次切回 App 直接停在刚才那一秒等待继续播放。
+                val posMs = captureCurrentPositionMs()
+                if (posMs > 0L) pendingSeekMs = posMs
+                pausedByLifecycleStop = true
+                engine?.pause()
+                if (!historySavedOnExit) {
+                    snapshotHistoryIndependent(overridePosSec = posMs / 1000.0)
+                }
+            } else {
+                enterImmersiveMode()
+            }
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) enterImmersiveMode()
+        if (hasFocus && !isInPictureInPictureMode) enterImmersiveMode()
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (engine?.isPlaying() == true) {
+        if (!isFinishing && !exitInProgress && engine?.isPlaying() == true) {
             runCatching {
                 val params = PictureInPictureParams.Builder()
                     .setAspectRatio(Rational(16, 9))
@@ -1752,7 +1855,102 @@ class MoonCastPlayerActivity : AppCompatActivity(), BasePlayerController.Callbac
         const val RESULT_DURATION_SEC = "durationSec"
         const val RESULT_EPISODE_NAME = "episodeName"
         const val RESULT_SESSION_ID = "sessionId"
+        private const val STATE_CURRENT_FID = "state_current_fid"
+        private const val STATE_CURRENT_INDEX = "state_current_index"
+        private const val STATE_CURRENT_EPISODE_NAME = "state_current_episode_name"
+        private const val STATE_RESUME_POSITION_MS = "state_resume_position_ms"
+        private const val STATE_ACTIVE_SESSION_ID = "state_active_session_id"
+        private const val STATE_QUALITY_KEY = "state_quality_key"
+        private const val STATE_EPISODES = "state_episodes"
+        private const val MAX_SAVED_STATE_EPISODES = 500
         private val VIDEO_EXTENSIONS = setOf("mp4", "mkv", "avi", "ts", "mov", "webm", "flv", "m2ts", "wmv", "rmvb")
+
+        internal data class RestoredPlaybackState(
+            val fid: String,
+            val currentIndex: Int,
+            val episodeName: String,
+            val resumePositionMs: Long,
+            val activeSessionId: String,
+            val qualityKey: String,
+            val episodes: List<PlayerEpisodeArg>,
+            val restoredFromState: Boolean
+        )
+
+        /**
+         * 退出 PiP 且生命周期已退回 CREATED，代表用户关闭了小窗（而非放大回全屏）。
+         */
+        internal fun isPipDismissed(lifecycleState: Lifecycle.State): Boolean =
+            lifecycleState == Lifecycle.State.CREATED
+
+        /**
+         * 计算播放页初始状态：后台重建（hasSavedState=true）优先恢复切出去前正在看的集数与进度，
+         * 避免重新读取原始 Intent 跳回第 1 集。
+         */
+        internal fun resolveInitialPlaybackState(
+            launchArgs: PlayerLaunchArgs,
+            hasSavedState: Boolean,
+            savedFid: String? = null,
+            savedIndex: Int = launchArgs.currentIndex,
+            savedEpisodeName: String? = null,
+            savedPositionMs: Long = -1L,
+            savedSessionId: String? = null,
+            savedQualityKey: String? = null,
+            savedEpisodes: List<PlayerEpisodeArg>? = null
+        ): RestoredPlaybackState {
+            val defaultEpisodes = launchArgs.episodes
+            val defaultIndex = if (defaultEpisodes.isNotEmpty()) {
+                launchArgs.currentIndex.coerceIn(0, defaultEpisodes.lastIndex)
+            } else {
+                launchArgs.currentIndex.coerceAtLeast(0)
+            }
+            val defaultEpisodeName = defaultEpisodes.getOrNull(defaultIndex)?.episodeName
+                ?.ifBlank { defaultEpisodes.getOrNull(defaultIndex)?.title.orEmpty() }
+                .orEmpty()
+            val defaultPosMs = (launchArgs.resumeSec * 1000.0).toLong().coerceAtLeast(0L)
+
+            if (!hasSavedState) {
+                return RestoredPlaybackState(
+                    fid = launchArgs.fid,
+                    currentIndex = defaultIndex,
+                    episodeName = defaultEpisodeName,
+                    resumePositionMs = defaultPosMs,
+                    activeSessionId = launchArgs.sessionId,
+                    qualityKey = "",
+                    episodes = defaultEpisodes,
+                    restoredFromState = false
+                )
+            }
+
+            val episodes = savedEpisodes?.takeIf { it.isNotEmpty() } ?: defaultEpisodes
+            val idx = if (episodes.isNotEmpty()) {
+                savedIndex.coerceIn(0, episodes.lastIndex)
+            } else {
+                savedIndex.coerceAtLeast(0)
+            }
+            val targetEp = episodes.getOrNull(idx)
+            val switchedEpisode = idx != defaultIndex
+            val fid = savedFid?.trim().orEmpty()
+                .ifBlank { targetEp?.fid.orEmpty().trim() }
+                .ifBlank { if (switchedEpisode) "" else launchArgs.fid }
+            val epName = savedEpisodeName?.trim().orEmpty()
+                .ifBlank { targetEp?.episodeName.orEmpty() }
+                .ifBlank { targetEp?.title.orEmpty() }
+                .ifBlank { if (switchedEpisode) "" else defaultEpisodeName }
+            val posMs = if (savedPositionMs >= 0L) savedPositionMs else defaultPosMs
+            val sessionId = savedSessionId?.trim().orEmpty().ifBlank { launchArgs.sessionId }
+            val qualityKey = savedQualityKey?.trim().orEmpty()
+
+            return RestoredPlaybackState(
+                fid = fid,
+                currentIndex = idx,
+                episodeName = epName,
+                resumePositionMs = posMs,
+                activeSessionId = sessionId,
+                qualityKey = qualityKey,
+                episodes = episodes,
+                restoredFromState = true
+            )
+        }
 
         internal data class EpisodeSwitchPlan(
             val rawFid: String,
