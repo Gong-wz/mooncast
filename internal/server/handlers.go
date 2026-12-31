@@ -273,6 +273,10 @@ func (h *Handler) publicStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
+	if glxosSSOSecret() != "" {
+		writeJSONError(w, http.StatusForbidden, "glxos_managed", "GLXOS 托管模式下请使用 GLXOS 统一账号登录")
+		return
+	}
 	ip := clientIPOf(r)
 	now := time.Now()
 	if h.loginLimiter != nil {
@@ -349,6 +353,10 @@ func (h *Handler) getAuthCaptcha(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
+	if glxosSSOSecret() != "" {
+		writeJSONError(w, http.StatusForbidden, "glxos_managed", "GLXOS 托管模式下请使用 GLXOS 统一账号管理")
+		return
+	}
 	allowReg, _ := h.db.GetSetting(r.Context(), "allow_register")
 	if allowReg == "0" {
 		writeJSONError(w, http.StatusForbidden, "register_disabled", "管理员已关闭自助注册，请联系管理员开通账号")
@@ -431,15 +439,16 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 	guestSearchEnabled := h.isGuestSearchEnabled(r.Context())
 	claims := GetClaims(r.Context())
 	ssoManaged := GetSSOManaged(r.Context())
+	allowRegister := allowReg != "0" && !ssoManaged && glxosSSOSecret() == ""
 	if claims == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authenticated":        false,
 			"role":                 "guest",
-			"allow_register":       allowReg != "0",
+			"allow_register":       allowRegister,
 			"require_login":        requireLogin,
 			"guest_search_enabled": guestSearchEnabled,
 			"session_expired":      HadInvalidToken(r.Context()),
-			"sso_managed":          false,
+			"sso_managed":          ssoManaged,
 		})
 		return
 	}
@@ -449,7 +458,7 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 		"username":             claims.Username,
 		"display_name":         claims.DisplayName,
 		"role":                 claims.Role,
-		"allow_register":       allowReg != "0",
+		"allow_register":       allowRegister,
 		"require_login":        requireLogin,
 		"guest_search_enabled": guestSearchEnabled,
 		"sso_managed":          ssoManaged,
@@ -3318,7 +3327,7 @@ func (h *Handler) updateSettings(w http.ResponseWriter, r *http.Request) {
 	if len(securityChanges) > 0 && h.logMgr != nil {
 		h.logMgr.LogAction("系统配置", actor, "更新访问控制开关", "ip="+clientIPOf(r)+" "+strings.Join(securityChanges, " "))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "relogin_required": reloginRequired})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "relogin_required": reloginRequired && !GetSSOManaged(r.Context())})
 }
 
 func (h *Handler) updateCookie(w http.ResponseWriter, r *http.Request) {

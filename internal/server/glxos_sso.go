@@ -32,6 +32,7 @@ const (
 	glxosSSOMaxSkewSec = 300
 
 	ctxSSOManagedKey  ctxKey = "mooncast_sso_managed"
+	ctxSSODisabledKey ctxKey = "mooncast_sso_disabled"
 	ctxGLXOSUserIDKey ctxKey = "mooncast_glxos_user_id"
 )
 
@@ -141,12 +142,14 @@ func randomUnusablePasswordHash() (string, error) {
 }
 
 // ResolveGLXOSSSO authenticates a request via GLXOS HMAC trust headers.
-// When GLXOS_SSO_SECRET is empty, returns ok=false and leaves MoonCast native auth untouched.
-func (a *Auth) ResolveGLXOSSSO(ctx context.Context, r *http.Request, now time.Time) (claims *UserClaims, glxosUserID string, ssoManaged bool, err error) {
+// When GLXOS_SSO_SECRET is empty or headers fail verification, returns ssoManaged=false.
+// When headers verify cleanly for a disabled user, returns ssoManaged=true, ssoDisabled=true
+// so OptionalAuth refuses fallback to native JWT cookies.
+func (a *Auth) ResolveGLXOSSSO(ctx context.Context, r *http.Request, now time.Time) (claims *UserClaims, glxosUserID string, ssoManaged bool, ssoDisabled bool, err error) {
 	secret := glxosSSOSecret()
 	userID, rawUsername, rawNickname, rawRole, ok := verifyGLXOSSSOHeaders(r, secret, now)
 	if !ok {
-		return nil, "", false, nil
+		return nil, "", false, false, nil
 	}
 
 	uname := normalizeGLXOSUsername(rawUsername, userID)
@@ -158,12 +161,12 @@ func (a *Auth) ResolveGLXOSSSO(ctx context.Context, r *http.Request, now time.Ti
 
 	u, err := a.db.GetUserByUsername(ctx, uname)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, false, err
 	}
 	if u == nil {
 		hash, herr := randomUnusablePasswordHash()
 		if herr != nil {
-			return nil, "", false, herr
+			return nil, "", false, false, herr
 		}
 		u = &database.User{
 			Username:     uname,
@@ -174,17 +177,17 @@ func (a *Auth) ResolveGLXOSSSO(ctx context.Context, r *http.Request, now time.Ti
 		if _, cerr := a.db.CreateUser(ctx, u); cerr != nil {
 			existing, gerr := a.db.GetUserByUsername(ctx, uname)
 			if gerr != nil {
-				return nil, "", false, gerr
+				return nil, "", false, false, gerr
 			}
 			if existing == nil {
-				return nil, "", false, cerr
+				return nil, "", false, false, cerr
 			}
 			u = existing
 		}
 	}
 
 	if u.Disabled {
-		return nil, "", false, nil
+		return nil, userID, true, true, nil
 	}
 
 	changed := false
@@ -198,7 +201,7 @@ func (a *Auth) ResolveGLXOSSSO(ctx context.Context, r *http.Request, now time.Ti
 	}
 	if changed {
 		if err := a.db.UpdateUser(ctx, u); err != nil {
-			return nil, "", false, err
+			return nil, "", false, false, err
 		}
 	}
 
@@ -207,11 +210,16 @@ func (a *Auth) ResolveGLXOSSSO(ctx context.Context, r *http.Request, now time.Ti
 		Username:    u.Username,
 		DisplayName: u.DisplayName,
 		Role:        u.Role,
-	}, userID, true, nil
+	}, userID, true, false, nil
 }
 
 func GetSSOManaged(ctx context.Context) bool {
 	v, _ := ctx.Value(ctxSSOManagedKey).(bool)
+	return v
+}
+
+func GetSSODisabled(ctx context.Context) bool {
+	v, _ := ctx.Value(ctxSSODisabledKey).(bool)
 	return v
 }
 

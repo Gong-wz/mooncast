@@ -287,11 +287,18 @@ func (a *Auth) OptionalAuth(next http.Handler) http.Handler {
 		ctx = context.WithValue(ctx, ctxVisitorKey, vid)
 
 		var claims *UserClaims
-		if ssoClaims, glxUID, ssoManaged, err := a.ResolveGLXOSSSO(ctx, r, time.Now()); err == nil && ssoManaged && ssoClaims != nil {
-			claims = ssoClaims
-			ctx = context.WithValue(ctx, ctxClaimsKey, ssoClaims)
+		if ssoClaims, glxUID, ssoManaged, ssoDisabled, err := a.ResolveGLXOSSSO(ctx, r, time.Now()); err == nil && ssoManaged {
 			ctx = context.WithValue(ctx, ctxSSOManagedKey, true)
 			ctx = context.WithValue(ctx, ctxGLXOSUserIDKey, glxUID)
+			if ssoDisabled {
+				ctx = context.WithValue(ctx, ctxSSODisabledKey, true)
+				if _, cErr := r.Cookie(authCookieName); cErr == nil {
+					a.ClearAuthCookie(w, r)
+				}
+			} else if ssoClaims != nil {
+				claims = ssoClaims
+				ctx = context.WithValue(ctx, ctxClaimsKey, ssoClaims)
+			}
 		} else if raw := a.extractToken(r); raw != "" {
 			if c, ok := a.VerifyToken(ctx, raw); ok {
 				claims = c
@@ -320,6 +327,10 @@ func (a *Auth) IsRequireLogin(ctx context.Context) bool {
 
 func (a *Auth) RequireLoginIfEnabled(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if GetSSODisabled(r.Context()) {
+			writeJSONError(w, http.StatusForbidden, "account_disabled", "该账号在影院中已被停用")
+			return
+		}
 		if GetClaims(r.Context()) == nil && a.IsRequireLogin(r.Context()) {
 			if HadInvalidToken(r.Context()) {
 				if a.onSecurityBlock != nil {
@@ -340,6 +351,10 @@ func (a *Auth) RequireLoginIfEnabled(next http.Handler) http.Handler {
 
 func (a *Auth) RequireUser(next http.Handler) http.Handler {
 	return a.OptionalAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if GetSSODisabled(r.Context()) {
+			writeJSONError(w, http.StatusForbidden, "account_disabled", "该账号在影院中已被停用")
+			return
+		}
 		if GetClaims(r.Context()) == nil {
 			msg := "请先登录后使用此功能"
 			if HadInvalidToken(r.Context()) {
@@ -354,6 +369,10 @@ func (a *Auth) RequireUser(next http.Handler) http.Handler {
 
 func (a *Auth) RequireAdmin(next http.Handler) http.Handler {
 	return a.OptionalAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if GetSSODisabled(r.Context()) {
+			writeJSONError(w, http.StatusForbidden, "account_disabled", "该账号在影院中已被停用")
+			return
+		}
 		claims := GetClaims(r.Context())
 		if claims == nil {
 			msg := "请先使用管理员账号登录"

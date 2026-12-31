@@ -2,21 +2,27 @@ import { useEffect, useState } from 'react';
 
 export type GlxosView = 'cinema' | 'admin' | '';
 
-const STORAGE_KEY = 'mooncast.glxos_view';
+const LEGACY_STORAGE_KEY = 'mooncast.glxos_view';
 
-/** Read ?glxos_view= and keep it for this browser tab so tab switches cannot drop it. */
+/**
+ * Read ?glxos_view= strictly from the current URL query string without sticky
+ * sessionStorage fallback, so navigating from /admin/cinema to /tv or
+ * /apps/open/:id in the same tab never stays locked in admin view.
+ */
 export function readGlxosView(): GlxosView {
   if (typeof window === 'undefined') return '';
   try {
+    sessionStorage.removeItem(LEGACY_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+  try {
     const raw = new URLSearchParams(window.location.search).get('glxos_view');
     if (raw === 'cinema' || raw === 'admin') {
-      sessionStorage.setItem(STORAGE_KEY, raw);
       return raw;
     }
-    const saved = sessionStorage.getItem(STORAGE_KEY);
-    if (saved === 'cinema' || saved === 'admin') return saved;
   } catch {
-    /* sessionStorage may be blocked */
+    /* ignore */
   }
   return '';
 }

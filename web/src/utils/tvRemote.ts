@@ -180,6 +180,7 @@ function onKeyDown(e: KeyboardEvent) {
   }
 
   if (key === 'Enter') {
+    if (isTextInput(document.activeElement)) return;
     const active = document.activeElement;
     if (active instanceof HTMLElement && active !== document.body) {
       e.preventDefault();
@@ -210,19 +211,16 @@ function onKeyDown(e: KeyboardEvent) {
 
 export function isTvRemoteMode(): boolean {
   try {
-    return sessionStorage.getItem(TV_MODE_KEY) === '1';
+    return new URLSearchParams(window.location.search).get('tv') === '1';
   } catch {
     return false;
   }
 }
 
-/** Enable TV remote mode when URL contains ?tv=1 (persisted for the session). */
+/** Enable TV remote mode strictly when current URL contains ?tv=1 (no sticky sessionStorage leak). */
 export function enableTvRemoteMode(): () => void {
   try {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('tv') === '1') {
-      sessionStorage.setItem(TV_MODE_KEY, '1');
-    }
+    sessionStorage.removeItem(TV_MODE_KEY);
   } catch {
     // ignore
   }

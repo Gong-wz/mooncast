@@ -397,6 +397,10 @@ export function App() {
   };
 
   const handleSessionsInvalidated = () => {
+    if (ssoManagedRef.current || user.sso_managed) {
+      refreshAccessPolicy();
+      return;
+    }
     syncNativeAuthToken('');
     setTheater(null);
     setActiveRoomId(null);

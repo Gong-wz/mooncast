@@ -1956,7 +1956,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           >
             {ssoManaged ? (
               <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-                以下为 GLXOS 同步账号。可查看身份与启用/停用状态；新增用户与重置密码请在 GLXOS 中维护。
+                以下为 GLXOS 同步账号。新增、停用、修改角色与重置密码请统一在 GLXOS 账号管理中维护。
               </p>
             ) : (
             <form onSubmit={handleCreateUser} className="subtle-chip rounded-2xl p-4 space-y-3">
@@ -2057,7 +2057,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         {u.role === 'admin' ? '设为普通用户' : '设为管理员'}
                       </MacButton>
                     )}
-                    <MacSwitch checked={!u.disabled} onChange={() => toggleDisableUser(u)} />
+                    {!ssoManaged && (
+                      <MacSwitch checked={!u.disabled} onChange={() => toggleDisableUser(u)} />
+                    )}
                     {!ssoManaged && (
                       <motion.button
                         whileTap={{ scale: 0.9 }}
