@@ -94,6 +94,8 @@ func NewRouter(h *Handler) http.Handler {
 	r.Route("/api/v1", func(api chi.Router) {
 		// 公开健康检查与登录注册
 		api.Get("/health", h.health)
+		// GLXOS 内部全量用户同步：与 SSO 相同的 HMAC 头，且仅 admin 角色签名可调用。
+		api.Post("/internal/glxos/sync-users", h.glxosSyncUsers)
 		api.Post("/auth/login", h.login)
 		api.Get("/auth/captcha", h.getAuthCaptcha)
 		api.Post("/auth/register", h.register)

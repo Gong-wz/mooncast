@@ -30,6 +30,8 @@ import { SettingsView } from './components/SettingsView';
 import { PreviewTheater, type TheaterInput } from './components/PreviewTheater';
 import { RoomView } from './components/RoomView';
 import { useBackHandler } from './utils/backHandler';
+import { enableTvRemoteMode } from './utils/tvRemote';
+import { useGlxosView } from './glxosView';
 
 interface ToastState {
   id: number;
@@ -195,9 +197,15 @@ export function App() {
   const userRoleRef = useRef(user.role);
   userRoleRef.current = user.role;
   const tabScrollRef = useRef<Partial<Record<NavTab, number>>>({});
+  const glxosView = useGlxosView();
+  const glxosViewRef = useRef(glxosView);
+  glxosViewRef.current = glxosView;
+  const ssoManagedRef = useRef(false);
+  ssoManagedRef.current = Boolean(user.sso_managed);
 
   const switchTab = (next: NavTab) => {
     if (next === 'settings' && userRoleRef.current !== 'admin') return;
+    if (next === 'settings' && ssoManagedRef.current && glxosViewRef.current !== 'admin') return;
     const currentTab = tabRef.current;
     tabScrollRef.current[currentTab] = window.scrollY || document.documentElement.scrollTop || 0;
     tabRef.current = next;
@@ -324,6 +332,10 @@ export function App() {
   const refreshingUnauthorizedRef = useRef(false);
 
   useEffect(() => {
+    return enableTvRemoteMode();
+  }, []);
+
+  useEffect(() => {
     setUnauthorizedHandler(() => {
       syncNativeAuthToken('');
       setTheater(null);
@@ -335,6 +347,7 @@ export function App() {
         require_login: prev.require_login,
         guest_search_enabled: prev.guest_search_enabled,
         session_expired: true,
+        sso_managed: prev.sso_managed,
       }));
       switchTab('home');
       if (!refreshingUnauthorizedRef.current) {
@@ -343,11 +356,14 @@ export function App() {
           .me()
           .then((me) => {
             if (!me.authenticated && me.session_expired) syncNativeAuthToken('');
+            ssoManagedRef.current = Boolean(me.sso_managed);
             setUser({ ...me, session_expired: me.session_expired ?? true });
-            setShowAuthModal(!me.require_login);
+            if (!me.sso_managed) {
+              setShowAuthModal(!me.require_login);
+            }
           })
           .catch(() => {
-            setShowAuthModal(true);
+            if (!ssoManagedRef.current) setShowAuthModal(true);
           })
           .finally(() => {
             refreshingUnauthorizedRef.current = false;
@@ -358,11 +374,17 @@ export function App() {
       .me()
       .then((me) => {
         if (!me.authenticated && me.session_expired) syncNativeAuthToken('');
+        ssoManagedRef.current = Boolean(me.sso_managed);
         setUser(me);
       })
       .catch(() => setUser({ authenticated: false, role: 'guest', allow_register: true }))
       .finally(() => setAuthReady(true));
   }, []);
+
+  useEffect(() => {
+    if (!authReady || !user.sso_managed || glxosView === 'admin') return;
+    if (tabRef.current === 'settings') switchTab('home');
+  }, [authReady, user.sso_managed, glxosView]);
 
   const refreshAccessPolicy = () => {
     api
@@ -391,6 +413,7 @@ export function App() {
   };
 
   const openAuthModal = (afterAuth?: () => void, hint?: string) => {
+    if (ssoManagedRef.current || user.sso_managed) return;
     pendingActionRef.current = afterAuth || null;
     setAuthHint(hint || '');
     setShowAuthModal(true);
@@ -667,7 +690,12 @@ export function App() {
     refreshAccessPolicy();
   };
 
-  const sheetOpen = Boolean(theater || showAuthModal || switchTarget || (tvPairCode && authReady));
+  const sheetOpen = Boolean(
+    theater || (!user.sso_managed && showAuthModal) || switchTarget || (tvPairCode && authReady)
+  );
+  const adminLocked =
+    authReady && Boolean(user.sso_managed) && user.role === 'admin' && glxosView === 'admin';
+  const showCinemaChrome = !adminLocked;
 
   return (
     <MotionConfig reducedMotion="user">
@@ -694,7 +722,7 @@ export function App() {
         </AnimatePresence>
 
         {/* Sticky Top macOS Frosted Glass Header */}
-        <TopNav
+        {showCinemaChrome && <TopNav
           active={tab}
           user={user}
           dark={dark}
@@ -716,7 +744,7 @@ export function App() {
           nativeShell={nativeShell}
           onNativeSettings={() => openNativeServerSettings()}
           onNativeCheckUpdate={() => triggerNativeCheckUpdate()}
-        />
+        />}
 
         {/* Main Content Workspace */}
         <motion.main
@@ -725,8 +753,21 @@ export function App() {
             opacity: sheetOpen ? 0.88 : 1,
           }}
           transition={{ type: 'spring', stiffness: 360, damping: 34 }}
-          className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5 pb-24 md:pb-5"
+          className={
+            showCinemaChrome
+              ? 'flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5 pb-24 md:pb-5'
+              : 'flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-5'
+          }
         >
+          {adminLocked ? (
+            <SettingsView
+              onNotify={notify}
+              onAccessPolicyChanged={refreshAccessPolicy}
+              onSessionsInvalidated={handleSessionsInvalidated}
+              ssoManaged
+            />
+          ) : (
+          <>
           {myActiveRoom && user.authenticated && (
             <div className="max-w-7xl mx-auto mb-4 bento-card rounded-[22px] px-4 py-3 flex flex-wrap items-center justify-between gap-3 border border-[#2563EB]/25 bg-[#2563EB]/5">
               <div className="flex items-center gap-3 min-w-0">
@@ -902,11 +943,15 @@ export function App() {
                   onNeedSwitchSource={openSmartSourceSwitch}
                 />
               )}
-              {tab === 'settings' && user.authenticated && user.role === 'admin' && (
+              {tab === 'settings' &&
+                user.authenticated &&
+                user.role === 'admin' &&
+                !(user.sso_managed && glxosView !== 'admin') && (
                 <SettingsView
                   onNotify={notify}
                   onAccessPolicyChanged={refreshAccessPolicy}
                   onSessionsInvalidated={handleSessionsInvalidated}
+                  ssoManaged={Boolean(user.sso_managed)}
                 />
               )}
               {tab === 'mine' && (
@@ -915,8 +960,8 @@ export function App() {
                   nativeShell={nativeShell}
                   onNavigate={switchTab}
                   onOpenAuth={() => openAuthModal()}
-                  onOpenChangePassword={() => setChangePwdOpen(true)}
-                  onLogout={handleLogout}
+                  onOpenChangePassword={user.sso_managed ? undefined : () => setChangePwdOpen(true)}
+                  onLogout={user.sso_managed ? undefined : handleLogout}
                   onNotify={notify}
                   onPlayHistory={(input) => launchTheater(input)}
                   onNeedSwitchSource={openSmartSourceSwitch}
@@ -925,9 +970,11 @@ export function App() {
             </motion.div>
           </AnimatePresence>
           </MobilePullToRefresh>
+          </>
+          )}
         </motion.main>
 
-        <MobileBottomNav
+        {showCinemaChrome && <MobileBottomNav
           active={tab}
           user={user}
           onSelectTab={(next) => {
@@ -937,7 +984,7 @@ export function App() {
             }
           }}
           onOpenAuth={() => openAuthModal()}
-        />
+        />}
 
         <AnimatePresence>
           {theater && (
@@ -1248,7 +1295,7 @@ export function App() {
         </AnimatePresence>
 
         <AnimatePresence>
-          {showAuthModal && (
+          {showAuthModal && !user.sso_managed && (
             <AuthModal
               allowRegister={user.allow_register}
               hint={authHint}
@@ -1278,7 +1325,7 @@ export function App() {
         </AnimatePresence>
 
         <ChangePasswordModal
-          open={changePwdOpen && user.authenticated}
+          open={changePwdOpen && user.authenticated && !user.sso_managed}
           username={user.username}
           onClose={() => setChangePwdOpen(false)}
           onNotify={notify}

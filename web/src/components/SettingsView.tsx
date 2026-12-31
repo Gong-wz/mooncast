@@ -14,6 +14,7 @@ interface SettingsViewProps {
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
   onAccessPolicyChanged?: () => void;
   onSessionsInvalidated?: () => void;
+  ssoManaged?: boolean;
 }
 
 function formatCacheBytes(bytes?: number): string {
@@ -56,7 +57,12 @@ const CACHE_SCOPE_LABELS: Record<CacheClearScope, string> = {
   subtitles: '在线字幕缓存',
 };
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify, onAccessPolicyChanged, onSessionsInvalidated }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  onNotify,
+  onAccessPolicyChanged,
+  onSessionsInvalidated,
+  ssoManaged = false,
+}) => {
   const [subTab, setSubTab] = useState<'system' | 'users' | 'logs'>('system');
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [profile, setProfile] = useState<QuarkProfile | null>(null);
@@ -571,6 +577,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify, onAccessPo
     }
   };
   const openSystemUpdate = () => {
+    if (ssoManaged) return;
     setUpdateModalOpen(true);
     void checkVersion(selectedNode);
   };
@@ -809,10 +816,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify, onAccessPo
         </div>
 
         <div className="flex flex-wrap items-center gap-2 max-w-full">
-          <MacButton size="sm" onClick={openSystemUpdate}>
-            <Download className="w-3.5 h-3.5 text-[#2563EB]" />
-            系统更新
-          </MacButton>
+          {ssoManaged ? (
+            <button
+              type="button"
+              onClick={() => {
+                if (window.parent && window.parent !== window) {
+                  window.parent.postMessage({ type: 'glxos:mooncast-upgrade' }, '*');
+                } else {
+                  onNotify('请在 GLXOS 应用商城更新镜像', 'info');
+                }
+              }}
+              title="点击更新镜像"
+              className="inline-flex items-center px-3 py-1.5 rounded-full text-[12px] font-semibold bg-[#2563EB]/10 hover:bg-[#2563EB]/20 text-[#2563EB] border border-[#2563EB]/20 whitespace-nowrap cursor-pointer transition-colors"
+            >
+              GLXOS 托管版 · v{bundledCurrent?.version || '1.7.1'}
+            </button>
+          ) : (
+            <MacButton size="sm" onClick={openSystemUpdate}>
+              <Download className="w-3.5 h-3.5 text-[#2563EB]" />
+              系统更新
+            </MacButton>
+          )}
           <div className="max-w-full overflow-x-auto no-scrollbar">
             <MacSegmented
               layoutId="admin-subtab-seg"
@@ -1930,6 +1954,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify, onAccessPo
             transition={{ type: 'spring', stiffness: 380, damping: 32 }}
             className="bento-card rounded-[24px] p-4 sm:p-6 space-y-5"
           >
+            {ssoManaged ? (
+              <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                以下为 GLXOS 同步账号。可查看身份与启用/停用状态；新增用户与重置密码请在 GLXOS 中维护。
+              </p>
+            ) : (
             <form onSubmit={handleCreateUser} className="subtle-chip rounded-2xl p-4 space-y-3">
               <div className="text-[13px] font-semibold inline-flex items-center gap-1.5">
                 <Plus className="w-4 h-4 text-[#2563EB]" /> 新增用户账号
@@ -1971,6 +2000,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify, onAccessPo
                 </div>
               </div>
             </form>
+            )}
 
             <div className="space-y-2">
               {users.map((u) => (
@@ -2001,6 +2031,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify, onAccessPo
                         >
                           {u.role === 'admin' ? '管理员' : '普通用户'}
                         </span>
+                        {ssoManaged && !u.disabled && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 whitespace-nowrap">
+                            已启用
+                          </span>
+                        )}
                         {u.disabled && (
                           <span className="px-2 py-0.5 rounded-full text-[10px] bg-rose-500/15 text-rose-500 whitespace-nowrap">
                             已停用
@@ -2011,21 +2046,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify, onAccessPo
                   </div>
 
                   <div className="flex flex-wrap items-center justify-end sm:justify-start gap-2 shrink-0">
-                    <MacButton size="sm" onClick={() => setResetPwdUser(u)}>
-                      <Pencil className="w-3.5 h-3.5" />
-                      编辑
-                    </MacButton>
-                    <MacButton size="sm" onClick={() => toggleUserRole(u)}>
-                      {u.role === 'admin' ? '设为普通用户' : '设为管理员'}
-                    </MacButton>
+                    {!ssoManaged && (
+                      <MacButton size="sm" onClick={() => setResetPwdUser(u)}>
+                        <Pencil className="w-3.5 h-3.5" />
+                        编辑
+                      </MacButton>
+                    )}
+                    {!ssoManaged && (
+                      <MacButton size="sm" onClick={() => toggleUserRole(u)}>
+                        {u.role === 'admin' ? '设为普通用户' : '设为管理员'}
+                      </MacButton>
+                    )}
                     <MacSwitch checked={!u.disabled} onChange={() => toggleDisableUser(u)} />
-                    <motion.button
-                      whileTap={{ scale: 0.9 }}
-                      onClick={() => removeUser(u)}
-                      className="w-8 h-8 rounded-xl subtle-chip subtle-chip-hover hover:text-rose-500 flex items-center justify-center cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </motion.button>
+                    {!ssoManaged && (
+                      <motion.button
+                        whileTap={{ scale: 0.9 }}
+                        onClick={() => removeUser(u)}
+                        className="w-8 h-8 rounded-xl subtle-chip subtle-chip-hover hover:text-rose-500 flex items-center justify-center cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </motion.button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -2035,7 +2076,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNotify, onAccessPo
       </AnimatePresence>
 
       <AnimatePresence>
-        {updateModalOpen && (
+        {updateModalOpen && !ssoManaged && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}

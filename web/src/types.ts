@@ -8,6 +8,7 @@ export interface UserMe {
   display_name?: string;
   role: UserRole;
   allow_register: boolean;
+  sso_managed?: boolean;
   require_login?: boolean;
   guest_search_enabled?: boolean;
   session_expired?: boolean;

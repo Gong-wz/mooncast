@@ -287,7 +287,12 @@ func (a *Auth) OptionalAuth(next http.Handler) http.Handler {
 		ctx = context.WithValue(ctx, ctxVisitorKey, vid)
 
 		var claims *UserClaims
-		if raw := a.extractToken(r); raw != "" {
+		if ssoClaims, glxUID, ssoManaged, err := a.ResolveGLXOSSSO(ctx, r, time.Now()); err == nil && ssoManaged && ssoClaims != nil {
+			claims = ssoClaims
+			ctx = context.WithValue(ctx, ctxClaimsKey, ssoClaims)
+			ctx = context.WithValue(ctx, ctxSSOManagedKey, true)
+			ctx = context.WithValue(ctx, ctxGLXOSUserIDKey, glxUID)
+		} else if raw := a.extractToken(r); raw != "" {
 			if c, ok := a.VerifyToken(ctx, raw); ok {
 				claims = c
 				ctx = context.WithValue(ctx, ctxClaimsKey, c)

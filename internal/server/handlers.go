@@ -3,9 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"time"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
@@ -27,8 +27,8 @@ import (
 	"mooncast/internal/douban"
 	"mooncast/internal/httpx"
 	"mooncast/internal/lifecycle"
-	"mooncast/internal/netutil"
 	"mooncast/internal/logger"
+	"mooncast/internal/netutil"
 	"mooncast/internal/pansou"
 	"mooncast/internal/quark"
 	"mooncast/internal/room"
@@ -47,29 +47,29 @@ var (
 )
 
 type Handler struct {
-	db        *database.DB
-	dataDir   string
-	auth      *Auth
-	quark     *quark.Client
-	tv        *quark.TVService
-	play      *quark.PlayService
-	pansou    *pansou.Facade
-	douban    *douban.Service
-	scraper   *scraper.Service
-	lifecycle *lifecycle.Service
-	tracker   *tracker.Scheduler
-	subtitle  *subtitle.Service
-	danmaku   *danmaku.Service
-	roomHub      *room.Hub
-	logMgr       *logger.Manager
-	log          *slog.Logger
-	loginLimiter           *loginRateLimiter
-	ipLimiter              *ipRateLimiter
-	captchas               *captchaStore
-	tvQR                   *tvQRStore
-	giteeAPIBase           string
-	giteeHTTPClient        *http.Client
-	posterBackfillInflight sync.Map
+	db                       *database.DB
+	dataDir                  string
+	auth                     *Auth
+	quark                    *quark.Client
+	tv                       *quark.TVService
+	play                     *quark.PlayService
+	pansou                   *pansou.Facade
+	douban                   *douban.Service
+	scraper                  *scraper.Service
+	lifecycle                *lifecycle.Service
+	tracker                  *tracker.Scheduler
+	subtitle                 *subtitle.Service
+	danmaku                  *danmaku.Service
+	roomHub                  *room.Hub
+	logMgr                   *logger.Manager
+	log                      *slog.Logger
+	loginLimiter             *loginRateLimiter
+	ipLimiter                *ipRateLimiter
+	captchas                 *captchaStore
+	tvQR                     *tvQRStore
+	giteeAPIBase             string
+	giteeHTTPClient          *http.Client
+	posterBackfillInflight   sync.Map
 	overviewBackfillInflight sync.Map
 	overviewBackfillLast     sync.Map
 	playAuditOnce            sync.Once
@@ -102,19 +102,19 @@ func NewHandler(
 		})
 	}
 	return &Handler{
-		db:        db,
-		dataDir:   dataDir,
-		auth:      auth,
-		quark:     q,
-		tv:        tv,
-		play:      play,
-		pansou:    ps,
-		douban:    dbSvc,
-		scraper:   sc,
-		lifecycle: lc,
-		tracker:   tr,
-		subtitle:  sub,
-		danmaku:   danmaku.NewService(dataDir, log),
+		db:           db,
+		dataDir:      dataDir,
+		auth:         auth,
+		quark:        q,
+		tv:           tv,
+		play:         play,
+		pansou:       ps,
+		douban:       dbSvc,
+		scraper:      sc,
+		lifecycle:    lc,
+		tracker:      tr,
+		subtitle:     sub,
+		danmaku:      danmaku.NewService(dataDir, log),
 		roomHub:      roomHub,
 		logMgr:       logMgr,
 		log:          log,
@@ -397,7 +397,6 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-
 func writeRawJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -431,6 +430,7 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 	requireLogin := h.isRequireLogin(r.Context())
 	guestSearchEnabled := h.isGuestSearchEnabled(r.Context())
 	claims := GetClaims(r.Context())
+	ssoManaged := GetSSOManaged(r.Context())
 	if claims == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authenticated":        false,
@@ -439,6 +439,7 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 			"require_login":        requireLogin,
 			"guest_search_enabled": guestSearchEnabled,
 			"session_expired":      HadInvalidToken(r.Context()),
+			"sso_managed":          false,
 		})
 		return
 	}
@@ -451,6 +452,7 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 		"allow_register":       allowReg != "0",
 		"require_login":        requireLogin,
 		"guest_search_enabled": guestSearchEnabled,
+		"sso_managed":          ssoManaged,
 	})
 }
 
@@ -1295,7 +1297,6 @@ func (h *Handler) getLibraryItem(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, item)
 }
-
 
 func (h *Handler) ensureLibrarySub(ctx context.Context, userID int64, item *database.MediaItem, enabled bool) (*database.TVSubscription, error) {
 	sub, err := h.db.GetSubscriptionByMediaItem(ctx, userID, item.ID)
@@ -2297,7 +2298,6 @@ func (h *Handler) backfillHistoryPosters(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-
 func extractEpisodeNum(name string) int {
 	if _, ep := scraper.ParseEpisodeNumbers(name); ep > 0 {
 		return ep
@@ -2344,76 +2344,76 @@ func (h *Handler) resumeHistory(w http.ResponseWriter, r *http.Request) {
 				playResp, perr = h.play.ResolvePlay(r.Context(), item.QuarkFID, clientType, r.UserAgent())
 			}
 			if perr == nil {
-			var subs []lifecycle.CloudSubtitle
-			var matchedSession *database.PreviewSession
-			var libID int64
-			if strings.HasPrefix(item.MediaKey, "lib:") {
-				libID, _ = strconv.ParseInt(strings.TrimPrefix(item.MediaKey, "lib:"), 10, 64)
-			} else if strings.HasPrefix(item.MediaKey, "library:") {
-				libID, _ = strconv.ParseInt(strings.TrimPrefix(item.MediaKey, "library:"), 10, 64)
-			}
-			if libID > 0 {
-				if mi, merr := h.db.GetMediaItem(r.Context(), libID); merr == nil && mi != nil && mi.UserID == claims.UserID {
-					subs = h.lifecycle.ListDirSubtitles(r.Context(), mi.QuarkDirFID)
+				var subs []lifecycle.CloudSubtitle
+				var matchedSession *database.PreviewSession
+				var libID int64
+				if strings.HasPrefix(item.MediaKey, "lib:") {
+					libID, _ = strconv.ParseInt(strings.TrimPrefix(item.MediaKey, "lib:"), 10, 64)
+				} else if strings.HasPrefix(item.MediaKey, "library:") {
+					libID, _ = strconv.ParseInt(strings.TrimPrefix(item.MediaKey, "library:"), 10, 64)
 				}
-			} else if previews, perr2 := h.db.ListCachedOrActivePreviews(r.Context()); perr2 == nil {
-				for _, sess := range previews {
-					if sess.UserID > 0 && sess.UserID != claims.UserID {
-						continue
+				if libID > 0 {
+					if mi, merr := h.db.GetMediaItem(r.Context(), libID); merr == nil && mi != nil && mi.UserID == claims.UserID {
+						subs = h.lifecycle.ListDirSubtitles(r.Context(), mi.QuarkDirFID)
 					}
-					matched := sess.PrimaryFID == item.QuarkFID
-					if !matched {
-						for _, f := range sess.Files {
-							if f.FID == item.QuarkFID {
-								matched = true
-								break
+				} else if previews, perr2 := h.db.ListCachedOrActivePreviews(r.Context()); perr2 == nil {
+					for _, sess := range previews {
+						if sess.UserID > 0 && sess.UserID != claims.UserID {
+							continue
+						}
+						matched := sess.PrimaryFID == item.QuarkFID
+						if !matched {
+							for _, f := range sess.Files {
+								if f.FID == item.QuarkFID {
+									matched = true
+									break
+								}
 							}
 						}
-					}
-					if matched {
-						sessCopy := sess
-						matchedSession = &sessCopy
-						if sess.QuarkTmpDirFID != "" {
-							subs = h.lifecycle.ListDirSubtitles(r.Context(), sess.QuarkTmpDirFID)
+						if matched {
+							sessCopy := sess
+							matchedSession = &sessCopy
+							if sess.QuarkTmpDirFID != "" {
+								subs = h.lifecycle.ListDirSubtitles(r.Context(), sess.QuarkTmpDirFID)
+							}
+							if len(subs) == 0 && len(sess.Files) > 0 {
+								subs = h.lifecycle.BuildCloudSubtitles(r.Context(), sess.Files)
+							}
+							break
 						}
-						if len(subs) == 0 && len(sess.Files) > 0 {
-							subs = h.lifecycle.BuildCloudSubtitles(r.Context(), sess.Files)
-						}
-						break
 					}
 				}
-			}
-			if subs == nil {
-				subs = []lifecycle.CloudSubtitle{}
-			}
-			resp := map[string]any{
-				"mode":      "direct",
-				"history":   item,
-				"play":      playResp,
-				"subtitles": subs,
-			}
-			if matchedSession != nil {
-				_ = h.db.ReactivatePreviewSession(r.Context(), matchedSession.ID)
-				matchedSession.Status = "active"
-				matchedSession.LastHeartbeat = time.Now().Unix()
-				resp["session"] = matchedSession
-			}
-			if libID > 0 {
-				resp["library_item_id"] = libID
-			}
-			h.rememberPlayMeta(item.QuarkFID, playAuditMeta{
-				Title:      item.Title,
-				FileName:   firstNonEmptyString(playResp.FileName, item.EpisodeName),
-				ShareURL:   item.ShareURL,
-				SourceType: "继续观看",
-				Username:   claims.Username,
-				ClientType: clientType,
-			})
-			if isNativePlaybackClient(clientType) && hasNativeDirectOriginal(playResp) {
-				h.recordPlaybackLog(r, item.QuarkFID, claims.Username, clientType, buildNativeStreamRoute(playResp))
-			}
-			writeJSON(w, http.StatusOK, resp)
-			return
+				if subs == nil {
+					subs = []lifecycle.CloudSubtitle{}
+				}
+				resp := map[string]any{
+					"mode":      "direct",
+					"history":   item,
+					"play":      playResp,
+					"subtitles": subs,
+				}
+				if matchedSession != nil {
+					_ = h.db.ReactivatePreviewSession(r.Context(), matchedSession.ID)
+					matchedSession.Status = "active"
+					matchedSession.LastHeartbeat = time.Now().Unix()
+					resp["session"] = matchedSession
+				}
+				if libID > 0 {
+					resp["library_item_id"] = libID
+				}
+				h.rememberPlayMeta(item.QuarkFID, playAuditMeta{
+					Title:      item.Title,
+					FileName:   firstNonEmptyString(playResp.FileName, item.EpisodeName),
+					ShareURL:   item.ShareURL,
+					SourceType: "继续观看",
+					Username:   claims.Username,
+					ClientType: clientType,
+				})
+				if isNativePlaybackClient(clientType) && hasNativeDirectOriginal(playResp) {
+					h.recordPlaybackLog(r, item.QuarkFID, claims.Username, clientType, buildNativeStreamRoute(playResp))
+				}
+				writeJSON(w, http.StatusOK, resp)
+				return
 			}
 		}
 	}
@@ -2599,14 +2599,14 @@ func (h *Handler) switchSourceAndPlay(w http.ResponseWriter, r *http.Request) {
 		h.logMgr.LogAction("预览会话", claims.Username, "智能换源转存续播: "+body.Title, "ip="+clientIPOf(r)+" share="+formatShareShort(body.ShareURL, ""))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session":          prep.Session,
-		"play":             prep.Play,
-		"subtitles":        prep.Subtitles,
-		"matched_fid":      chosenFID,
-		"matched_name":     chosenName,
-		"matched_episode":  targetEp,
-		"resume_sec":       body.PositionSec,
-		"share_files":      insp.Files,
+		"session":         prep.Session,
+		"play":            prep.Play,
+		"subtitles":       prep.Subtitles,
+		"matched_fid":     chosenFID,
+		"matched_name":    chosenName,
+		"matched_episode": targetEp,
+		"resume_sec":      body.PositionSec,
+		"share_files":     insp.Files,
 	})
 }
 
@@ -2898,8 +2898,6 @@ func (h *Handler) updateCachedSubtitleOffset(w http.ResponseWriter, r *http.Requ
 
 // ---- Admin Settings ----
 
-
-
 func (h *Handler) probeUpdateNodes(w http.ResponseWriter, r *http.Request) {
 	nodes := updater.ProbeNodes(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
@@ -2920,6 +2918,10 @@ func (h *Handler) currentSystemUpdate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updater.Current())
 }
 func (h *Handler) applySystemUpdate(w http.ResponseWriter, r *http.Request) {
+	if glxosSSOSecret() != "" {
+		writeJSONError(w, http.StatusForbidden, "glxos_managed", "GLXOS 容器托管版请通过应用商城更新镜像")
+		return
+	}
 	var body updater.Request
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body) != nil {
 		writeJSONError(w, 400, "invalid_request", "请刷新页面重新检查")
@@ -3531,7 +3533,6 @@ func (h *Handler) cleanupTmp(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"cleaned": cleaned})
 }
-
 
 // ---- Douban Discovery & Poster Proxy ----
 

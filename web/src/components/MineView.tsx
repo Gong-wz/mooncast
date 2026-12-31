@@ -1,6 +1,7 @@
 import React from 'react';
 import { Shield, SlidersHorizontal, LogIn, LogOut, KeyRound } from 'lucide-react';
 import type { NavTab, UserMe } from '../types';
+import { useGlxosView } from '../glxosView';
 import { AndroidClientCard } from './AndroidClientCard';
 import { HistoryView } from './HistoryView';
 import type { TheaterInput } from './PreviewTheater';
@@ -28,6 +29,9 @@ export const MineView: React.FC<MineViewProps> = ({
   onPlayHistory,
   onNeedSwitchSource,
 }) => {
+  const glxosView = useGlxosView();
+  const showAdminEntry =
+    user.authenticated && user.role === 'admin' && !(user.sso_managed && glxosView !== 'admin');
   return (
     <div className="space-y-5">
       <div className="bento-card rounded-[22px] p-4 flex flex-wrap items-center gap-3">
@@ -45,7 +49,13 @@ export const MineView: React.FC<MineViewProps> = ({
             <>
               <div className="text-[15px] font-bold truncate">{user.display_name || user.username}</div>
               <div className="text-[12px] text-[var(--text-secondary)]">
-                {user.role === 'admin' ? '管理员' : '已登录 · 多端同步已开启'}
+                {user.sso_managed
+                  ? user.role === 'admin'
+                    ? 'GLXOS · 管理员'
+                    : `GLXOS · @${user.username}`
+                  : user.role === 'admin'
+                    ? '管理员'
+                    : '已登录 · 多端同步已开启'}
               </div>
             </>
           ) : (
@@ -55,7 +65,7 @@ export const MineView: React.FC<MineViewProps> = ({
             </>
           )}
         </div>
-        {!user.authenticated && (
+        {!user.authenticated && !user.sso_managed && (
           <button
             type="button"
             onClick={onOpenAuth}
@@ -64,7 +74,7 @@ export const MineView: React.FC<MineViewProps> = ({
             <LogIn className="w-3.5 h-3.5" /> 登录
           </button>
         )}
-        {user.authenticated && (onOpenChangePassword || onLogout) && (
+        {user.authenticated && !user.sso_managed && (onOpenChangePassword || onLogout) && (
           <div className="flex flex-wrap items-center gap-2 shrink-0 max-w-full">
             {onOpenChangePassword && (
               <button
@@ -86,11 +96,22 @@ export const MineView: React.FC<MineViewProps> = ({
             )}
           </div>
         )}
+        {user.authenticated && user.sso_managed && (
+          <span
+            className={`px-2.5 py-1 rounded-xl text-[11px] font-semibold shrink-0 ${
+              user.role === 'admin'
+                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                : 'bg-[#2563EB]/10 text-[#2563EB]'
+            }`}
+          >
+            {user.role === 'admin' ? '管理员' : '普通用户'}
+          </span>
+        )}
       </div>
 
       {nativeShell && <AndroidClientCard onNotify={onNotify} />}
 
-      {user.authenticated && user.role === 'admin' && (
+      {showAdminEntry && (
         <button
           type="button"
           onClick={() => onNavigate('settings')}

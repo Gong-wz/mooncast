@@ -19,6 +19,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import type { NavTab, UserMe } from '../types';
+import { useGlxosView } from '../glxosView';
 
 interface TopNavProps {
   active: NavTab;
@@ -113,11 +114,17 @@ export const TopNav: React.FC<TopNavProps> = ({
     };
   }, [accountMenuOpen]);
 
-  const visibleItems = NAV_ITEMS.filter((it) => !it.adminOnly || user.role === 'admin');
+  const ssoManaged = Boolean(user.sso_managed);
+  const glxosView = useGlxosView();
+  const hideAdminEntry = ssoManaged && glxosView !== 'admin';
+  const visibleItems = NAV_ITEMS.filter((it) => {
+    if (it.adminOnly && (user.role !== 'admin' || hideAdminEntry)) return false;
+    return true;
+  });
 
   const handleNavClick = (it: NavDef) => {
     if (it.requireAuth && !user.authenticated) {
-      onOpenAuth();
+      if (!ssoManaged) onOpenAuth();
       return;
     }
     onSelectTab(it.id);
@@ -312,33 +319,42 @@ export const TopNav: React.FC<TopNavProps> = ({
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAccountMenuOpen(false);
-                      onOpenChangePassword?.();
-                    }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer text-left"
-                  >
-                    <KeyRound className="w-4 h-4 text-[#2563EB]" />
-                    修改密码
-                  </button>
+                  {!ssoManaged && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAccountMenuOpen(false);
+                          onOpenChangePassword?.();
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer text-left"
+                      >
+                        <KeyRound className="w-4 h-4 text-[#2563EB]" />
+                        修改密码
+                      </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAccountMenuOpen(false);
-                      onLogout();
-                    }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] text-rose-500 hover:bg-rose-500/10 transition-colors cursor-pointer text-left"
-                  >
-                    <LogOut className="w-4 h-4" />
-                    退出登录
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAccountMenuOpen(false);
+                          onLogout();
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] text-rose-500 hover:bg-rose-500/10 transition-colors cursor-pointer text-left"
+                      >
+                        <LogOut className="w-4 h-4" />
+                        退出登录
+                      </button>
+                    </>
+                  )}
+                  {ssoManaged && (
+                    <div className="px-3 py-2 text-[11px] text-[var(--text-tertiary)]">
+                      由 GLXOS 统一登录托管
+                    </div>
+                  )}
                 </div>
               )}
             </div>
-          ) : (
+          ) : !ssoManaged ? (
             <button
               type="button"
               onClick={onOpenAuth}
@@ -346,7 +362,7 @@ export const TopNav: React.FC<TopNavProps> = ({
             >
               登录
             </button>
-          )}
+          ) : null}
         </div>
       </div>
 

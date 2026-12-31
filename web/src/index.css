@@ -225,3 +225,18 @@ video::-webkit-media-text-track-display-backdrop {
     transform: scale(0.97) translateZ(0);
   }
 }
+
+/* GLXOS TV 遥控器焦点高亮 */
+.tv-remote-mode :focus-visible,
+.tv-remote-mode .tv-focus-ring {
+  outline: 3px solid #3b82f6 !important;
+  outline-offset: 3px !important;
+  box-shadow: 0 0 0 6px rgba(59, 130, 246, 0.28) !important;
+  border-radius: 14px;
+}
+
+.tv-remote-mode video.tv-focus-ring,
+.tv-remote-mode video:focus-visible {
+  outline-offset: 0 !important;
+  border-radius: 12px;
+}
